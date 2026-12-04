@@ -31,32 +31,38 @@ INSERT INTO code_transfers (
     transfer_id,
     nameplate,
     sender_token_hash,
+    version,
     offer,
+    offer_ek,
     created_at,
     expires_at
 )
 VALUES (
-    $1, $2, $3, $4, $5, $6
+    $1, $2, $3, $4, $5, $6, $7, $8
 );
 
 -- name: ClaimTransfer :one
+-- Hands the transfer under a nameplate to a receiver of its version. One of
+-- another version is left alone: its claim stays free for a receiver that
+-- speaks it.
 UPDATE code_transfers
 SET receiver_token_hash = sqlc.arg(receiver_token_hash)
 WHERE nameplate = sqlc.arg(nameplate)
+  AND version = sqlc.arg(version)
   AND receiver_token_hash IS NULL
   AND closed_at IS NULL
   AND expires_at > sqlc.arg(now_at)
 RETURNING *;
 
--- name: ClaimedTransferExists :one
-SELECT EXISTS (
-    SELECT 1
-    FROM code_transfers
-    WHERE nameplate = sqlc.arg(nameplate)
-      AND receiver_token_hash IS NOT NULL
-      AND closed_at IS NULL
-      AND expires_at > sqlc.arg(now_at)
-);
+-- name: ActiveTransferOnNameplate :one
+-- What a claim that took nothing ran into, if anything: at most one
+-- transfer is active under a nameplate.
+SELECT (receiver_token_hash IS NOT NULL)::BOOLEAN AS claimed,
+       version
+FROM code_transfers
+WHERE nameplate = sqlc.arg(nameplate)
+  AND closed_at IS NULL
+  AND expires_at > sqlc.arg(now_at);
 
 -- name: GetTransfer :one
 SELECT *
@@ -67,6 +73,7 @@ WHERE transfer_id = $1;
 -- Writes the receiver's answer once, while the transfer is active.
 UPDATE code_transfers
 SET answer_share        = sqlc.arg(answer_share),
+    answer_ct           = sqlc.arg(answer_ct),
     answer_confirmation = sqlc.arg(answer_confirmation)
 WHERE transfer_id = sqlc.arg(transfer_id)
   AND answer_share IS NULL

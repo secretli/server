@@ -20,12 +20,17 @@ var (
 	testAnswerShare  = bytes.Repeat([]byte{'b'}, domain.TransferShareBytes)
 	testConfirmation = bytes.Repeat([]byte{'t'}, domain.TransferConfirmationBytes)
 	testDelivery     = bytes.Repeat([]byte{'s'}, domain.TransferDeliveryBytes)
+
+	// What a version 2 transfer adds.
+	testEncapsulationKey = bytes.Repeat([]byte{'k'}, domain.TransferEncapsulationKeyBytes)
+	testCiphertext       = bytes.Repeat([]byte{'c'}, domain.TransferCiphertextBytes)
 )
 
 func newTestTransfer(id string, now time.Time) *domain.Transfer {
 	return &domain.Transfer{
 		TransferID:      id,
 		SenderTokenHash: tokencrypto.TokenHash("sender-" + id),
+		Version:         domain.TransferVersion1,
 		Offer:           testOffer,
 		CreatedAt:       now,
 		ExpiresAt:       now.Add(10 * time.Minute),
@@ -41,16 +46,31 @@ func createTestTransfer(t *testing.T, repo *pgadapter.SecretRepo, id string, now
 	return transfer
 }
 
+// createTestTransferV2 opens a version 2 transfer: its offer has a key.
+func createTestTransferV2(t *testing.T, repo *pgadapter.SecretRepo, id string, now time.Time) *domain.Transfer {
+	t.Helper()
+	transfer := newTestTransfer(id, now)
+	transfer.Version, transfer.OfferEK = domain.TransferVersion2, testEncapsulationKey
+	if err := repo.CreateTransfer(context.Background(), transfer, 999, now); err != nil {
+		t.Fatalf("CreateTransfer(%s): %v", id, err)
+	}
+	return transfer
+}
+
 func claimTestTransfer(t *testing.T, repo *pgadapter.SecretRepo, transfer *domain.Transfer, now time.Time) {
 	t.Helper()
-	if _, err := repo.ClaimTransfer(context.Background(), transfer.Nameplate, "receiver-"+transfer.TransferID, now); err != nil {
+	if _, err := repo.ClaimTransfer(context.Background(), transfer.Nameplate, transfer.Version, "receiver-"+transfer.TransferID, now); err != nil {
 		t.Fatalf("ClaimTransfer(%s): %v", transfer.TransferID, err)
 	}
 }
 
 func answerTestTransfer(t *testing.T, repo *pgadapter.SecretRepo, transfer *domain.Transfer, now time.Time) {
 	t.Helper()
-	stored, err := repo.AnswerTransfer(context.Background(), transfer.TransferID, testAnswerShare, testConfirmation, now)
+	var ciphertext []byte
+	if transfer.Version == domain.TransferVersion2 {
+		ciphertext = testCiphertext
+	}
+	stored, err := repo.AnswerTransfer(context.Background(), transfer.TransferID, testAnswerShare, ciphertext, testConfirmation, now)
 	if err != nil || !stored {
 		t.Fatalf("AnswerTransfer(%s) = %v, %v", transfer.TransferID, stored, err)
 	}
@@ -187,7 +207,7 @@ func TestTransferClaimSucceedsOnceAndReturnsTheOffer(t *testing.T) {
 	now := time.Now()
 	transfer := createTestTransfer(t, repo, "claim-me", now)
 
-	claimed, err := repo.ClaimTransfer(ctx, transfer.Nameplate, "receiver-hash", now)
+	claimed, err := repo.ClaimTransfer(ctx, transfer.Nameplate, domain.TransferVersion1, "receiver-hash", now)
 	if err != nil {
 		t.Fatalf("ClaimTransfer: %v", err)
 	}
@@ -195,10 +215,10 @@ func TestTransferClaimSucceedsOnceAndReturnsTheOffer(t *testing.T) {
 		t.Errorf("claimed = %+v", claimed)
 	}
 
-	if _, err := repo.ClaimTransfer(ctx, transfer.Nameplate, "attacker-hash", now); !errors.Is(err, domain.ErrConflict) {
+	if _, err := repo.ClaimTransfer(ctx, transfer.Nameplate, domain.TransferVersion1, "attacker-hash", now); !errors.Is(err, domain.ErrConflict) {
 		t.Errorf("second claim: err = %v, want ErrConflict", err)
 	}
-	if _, err := repo.ClaimTransfer(ctx, 42, "receiver-hash", now); !errors.Is(err, domain.ErrNotFound) {
+	if _, err := repo.ClaimTransfer(ctx, 42, domain.TransferVersion1, "receiver-hash", now); !errors.Is(err, domain.ErrNotFound) {
 		t.Errorf("unknown nameplate: err = %v, want ErrNotFound", err)
 	}
 }
@@ -208,7 +228,7 @@ func TestTransferClaimRejectsAnExpiredTransfer(t *testing.T) {
 	now := time.Now()
 	transfer := createTestTransfer(t, repo, "expired", now)
 
-	_, err := repo.ClaimTransfer(context.Background(), transfer.Nameplate, "receiver-hash", now.Add(11*time.Minute))
+	_, err := repo.ClaimTransfer(context.Background(), transfer.Nameplate, domain.TransferVersion1, "receiver-hash", now.Add(11*time.Minute))
 
 	if !errors.Is(err, domain.ErrNotFound) {
 		t.Errorf("err = %v, want ErrNotFound", err)
@@ -221,12 +241,12 @@ func TestTransferAnswerNeedsAClaimAndIsWrittenOnce(t *testing.T) {
 	now := time.Now()
 	transfer := createTestTransfer(t, repo, "answer-me", now)
 
-	if stored, err := repo.AnswerTransfer(ctx, transfer.TransferID, testAnswerShare, testConfirmation, now); err != nil || stored {
+	if stored, err := repo.AnswerTransfer(ctx, transfer.TransferID, testAnswerShare, nil, testConfirmation, now); err != nil || stored {
 		t.Errorf("answer before the claim = %v, %v, want not stored", stored, err)
 	}
 	claimTestTransfer(t, repo, transfer, now)
 	answerTestTransfer(t, repo, transfer, now)
-	if stored, err := repo.AnswerTransfer(ctx, transfer.TransferID, testDelivery[:32], testConfirmation, now); err != nil || stored {
+	if stored, err := repo.AnswerTransfer(ctx, transfer.TransferID, testDelivery[:32], nil, testConfirmation, now); err != nil || stored {
 		t.Errorf("second answer = %v, %v, want not stored", stored, err)
 	}
 
@@ -315,5 +335,85 @@ func TestTransferCleanupDeletesEndedTransfers(t *testing.T) {
 	}
 	if _, err := repo.GetTransfer(ctx, closed.TransferID); !errors.Is(err, domain.ErrNotFound) {
 		t.Errorf("closed transfer: err = %v, want it deleted", err)
+	}
+}
+
+func TestTransferVersion2KeepsTheEncapsulationKeyAndTheCiphertext(t *testing.T) {
+	repo := pgadapter.NewSecretRepo(setupTestDB(t))
+	ctx := context.Background()
+	now := time.Now()
+	transfer := createTestTransferV2(t, repo, "version-2", now)
+
+	claimed, err := repo.ClaimTransfer(ctx, transfer.Nameplate, domain.TransferVersion2, "receiver-hash", now)
+	if err != nil {
+		t.Fatalf("ClaimTransfer: %v", err)
+	}
+	if claimed.Version != domain.TransferVersion2 || !bytes.Equal(claimed.OfferEK, testEncapsulationKey) || !bytes.Equal(claimed.Offer, testOffer) {
+		t.Errorf("claimed version %d with a key of %d bytes, want version 2 and the sender's key", claimed.Version, len(claimed.OfferEK))
+	}
+	answerTestTransfer(t, repo, transfer, now)
+
+	got, err := repo.GetTransfer(ctx, transfer.TransferID)
+	if err != nil {
+		t.Fatalf("GetTransfer: %v", err)
+	}
+	if !bytes.Equal(got.AnswerCT, testCiphertext) || !bytes.Equal(got.AnswerShare, testAnswerShare) || !bytes.Equal(got.AnswerConfirmation, testConfirmation) {
+		t.Errorf("answer = %d, %d and %d bytes, want the share, the ciphertext and the tag", len(got.AnswerShare), len(got.AnswerCT), len(got.AnswerConfirmation))
+	}
+}
+
+// A version 1 transfer has neither value, before its answer and after.
+func TestTransferVersion1HasNoEncapsulationKeyAndNoCiphertext(t *testing.T) {
+	repo := pgadapter.NewSecretRepo(setupTestDB(t))
+	now := time.Now()
+	transfer := createTestTransfer(t, repo, "version-1", now)
+	claimTestTransfer(t, repo, transfer, now)
+	answerTestTransfer(t, repo, transfer, now)
+
+	got, err := repo.GetTransfer(context.Background(), transfer.TransferID)
+	if err != nil {
+		t.Fatalf("GetTransfer: %v", err)
+	}
+	if got.Version != domain.TransferVersion1 || got.OfferEK != nil || got.AnswerCT != nil || !got.Answered() {
+		t.Errorf("version %d, key %v, ciphertext %v, answered %v; want an answered version 1 transfer without either", got.Version, got.OfferEK, got.AnswerCT, got.Answered())
+	}
+}
+
+// A receiver of another version gets nothing and takes nothing: the claim
+// stays for one that speaks the transfer's version.
+func TestTransferClaimOfAnotherVersionLeavesTheTransferUnclaimed(t *testing.T) {
+	repo := pgadapter.NewSecretRepo(setupTestDB(t))
+	ctx := context.Background()
+	now := time.Now()
+
+	for _, tc := range []struct {
+		name     string
+		transfer *domain.Transfer
+		other    int
+	}{
+		{"an older receiver", createTestTransferV2(t, repo, "newer-sender", now), domain.TransferVersion1},
+		{"an older sender", createTestTransfer(t, repo, "older-sender", now), domain.TransferVersion2},
+	} {
+		_, err := repo.ClaimTransfer(ctx, tc.transfer.Nameplate, tc.other, "other-hash", now)
+		refused, ok := errors.AsType[*domain.TransferVersionError](err)
+		if !ok || refused.Version != tc.transfer.Version {
+			t.Fatalf("%s: err = %v, want a TransferVersionError naming version %d", tc.name, err, tc.transfer.Version)
+		}
+		got, err := repo.GetTransfer(ctx, tc.transfer.TransferID)
+		if err != nil {
+			t.Fatalf("%s: GetTransfer: %v", tc.name, err)
+		}
+		if got.Claimed() {
+			t.Fatalf("%s: the refused claim took the transfer", tc.name)
+		}
+
+		claimed, err := repo.ClaimTransfer(ctx, tc.transfer.Nameplate, tc.transfer.Version, "receiver-hash", now)
+		if err != nil || claimed.TransferID != tc.transfer.TransferID {
+			t.Errorf("%s: a claim of the transfer's version after the refusal = %v, %v", tc.name, claimed, err)
+		}
+		// Once it is taken, that is what any other claim is told.
+		if _, err := repo.ClaimTransfer(ctx, tc.transfer.Nameplate, tc.other, "other-hash", now); !errors.Is(err, domain.ErrConflict) {
+			t.Errorf("%s: a claim of a taken transfer: err = %v, want ErrConflict", tc.name, err)
+		}
 	}
 }

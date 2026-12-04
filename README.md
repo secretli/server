@@ -11,7 +11,7 @@ The server cannot read what it stores. Keys are derived and used only by the cli
 - **Owner status:** a link can tell whether a recipient has opened a reusable secret. Never when. Once a secret is deleted, expires or, being one-time, has been opened, nothing about it is told: its link gets the same 404 as one that never existed.
 - **Deletion:** the owner link's deletion token removes a secret at once; its object leaves storage within a minute.
 - **Reserved links:** a public id stays taken until the expiry of the secret that took it, also after the secret was opened or deleted, so nobody holding the link can put other content under it (see [SECURITY.md](SECURITY.md)).
-- **Short-code hand-off:** a relay through which two devices pass a link after a password-authenticated key exchange. The server only sees public key-exchange shares and ciphertext.
+- **Short-code hand-off:** a relay through which two devices pass a link after a password-authenticated key exchange. The server only sees public key-exchange values and ciphertext. It relays two versions of the exchange, which do not work with each other: version 2 adds an ML-KEM-768 encapsulation, so its offer carries an encapsulation key (`ek`) next to the share and its answer a ciphertext (`ct`). Opening and claiming a transfer name the version (`"version": 2`; a request that names none speaks version 1), and a transfer is of its sender's. A receiver of the other version gets a 400 whose `details.reason` says which side has to update, `client_too_old` for the receiver and `peer_too_old` for the sender, and the transfer stays unclaimed. Version 1 is relayed only until the released clients speak version 2.
 - **Cleanup:** a worker runs every minute. It forgets secrets past their expiry and opened one-time secrets whose download ended, frees public ids past their expiry, abandons uploads that ran out of time, and is the only code that deletes from storage: every object is on file from before it is written until after it is deleted, so storage never holds one the database has forgotten.
 - **Storage outages:** while object storage can't be reached or answers with server errors, every call that needs it (starting, uploading and completing an upload, opening a one-time secret, reading a range) gets 503 with `Retry-After`, which the clients wait out and repeat a few times; the cleanup removes in a later cycle whatever it could not remove. A one-time secret whose download an outage interrupts can still be lost once its session ends.
 - **Logs:** a request is logged by its route, not its path, so the logs don't say which secret was asked for.
@@ -28,7 +28,7 @@ The server cannot read what it stores. Keys are derived and used only by the cli
 | `POST /api/v1/secrets/{id}/retrieval-session` | open the secret for reading |
 | `GET /api/v1/secrets/{id}/blob` | read a byte range within a retrieval session |
 | `DELETE /api/v1/secrets/{id}` | delete, with the owner's deletion token |
-| `POST /api/v1/transfers`, `/claim`; `POST` and `GET` `/{id}/answer`, `/{id}/delivery`; `DELETE /{id}` | the short-code relay: open and claim a transfer, write each leg once and wait for it up to 25 s, end it early |
+| `POST /api/v1/transfers`, `/claim`; `POST` and `GET` `/{id}/answer`, `/{id}/delivery`; `DELETE /{id}` | the short-code relay: open and claim a transfer of version 1 or 2, write each leg once and wait for it up to 25 s, end it early |
 | `GET /api/v1/version` | the commit the server was built from |
 | `GET /api/v1/health/live`, `/api/v1/health/ready` | liveness and readiness |
 | `GET /metrics` | Prometheus metrics, optionally behind a bearer token |
@@ -137,7 +137,7 @@ make lint
 make vuln
 ```
 
-The API test (`apitest/`) checks a running server through its HTTP API alone, with no client and no format library: uploads in one and several parts, the upload rules, metadata, retrieval and byte ranges, one-time and reusable secrets, that a gone secret answers like one that never was and its link cannot be reused, deletion, times kept to the minute, and the short-code relay. The server never decrypts anything, so random bytes stand in for ciphertext. It sends more requests than the rate limits allow from one address, so the server under test needs raised limits:
+The API test (`apitest/`) checks a running server through its HTTP API alone, with no client and no format library: uploads in one and several parts, the upload rules, metadata, retrieval and byte ranges, one-time and reusable secrets, that a gone secret answers like one that never was and its link cannot be reused, deletion, times kept to the minute, and the short-code relay in both of its versions and where they meet. The server never decrypts anything, so random bytes stand in for ciphertext. It sends more requests than the rate limits allow from one address, so the server under test needs raised limits:
 
 ```bash
 make build && RATE_LIMIT_MULTIPLIER=100 ./bin/secretli   # with DATABASE_URL and S3_* set

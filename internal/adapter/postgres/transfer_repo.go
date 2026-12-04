@@ -41,7 +41,9 @@ func (r *SecretRepo) CreateTransfer(ctx context.Context, t *domain.Transfer, max
 		TransferID:      t.TransferID,
 		Nameplate:       nameplate,
 		SenderTokenHash: t.SenderTokenHash,
+		Version:         int16(t.Version), //nolint:gosec // one of the two versions
 		Offer:           t.Offer,
+		OfferEk:         t.OfferEK,
 		CreatedAt:       timestamptz(t.CreatedAt),
 		ExpiresAt:       timestamptz(t.ExpiresAt),
 	})
@@ -58,29 +60,46 @@ func (r *SecretRepo) CreateTransfer(ctx context.Context, t *domain.Transfer, max
 	return nil
 }
 
-func (r *SecretRepo) ClaimTransfer(ctx context.Context, nameplate int, receiverTokenHash string, now time.Time) (*domain.Transfer, error) {
+func (r *SecretRepo) ClaimTransfer(ctx context.Context, nameplate, version int, receiverTokenHash string, now time.Time) (*domain.Transfer, error) {
 	row, err := r.q.ClaimTransfer(ctx, dbsqlc.ClaimTransferParams{
 		ReceiverTokenHash: text(receiverTokenHash),
 		Nameplate:         int32(nameplate), //nolint:gosec // validated range
+		Version:           int16(version),   //nolint:gosec // one of the two versions
 		NowAt:             timestamptz(now),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		claimed, err := r.q.ClaimedTransferExists(ctx, dbsqlc.ClaimedTransferExistsParams{
-			Nameplate: int32(nameplate), //nolint:gosec // validated range
-			NowAt:     timestamptz(now),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("check claimed transfer: %w", err)
-		}
-		if claimed {
-			return nil, domain.ErrConflict
-		}
-		return nil, domain.ErrNotFound
+		return nil, r.whyNotClaimed(ctx, nameplate, version, now)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("claim transfer: %w", err)
 	}
 	return transferFromRow(row), nil
+}
+
+// whyNotClaimed tells apart the claims that took nothing: the transfer
+// under the nameplate was claimed before, is of another version, or is not
+// there. It writes nothing, so a transfer of another version stays free for
+// a receiver that speaks it.
+func (r *SecretRepo) whyNotClaimed(ctx context.Context, nameplate, version int, now time.Time) error {
+	active, err := r.q.ActiveTransferOnNameplate(ctx, dbsqlc.ActiveTransferOnNameplateParams{
+		Nameplate: int32(nameplate), //nolint:gosec // validated range
+		NowAt:     timestamptz(now),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("check transfer under nameplate: %w", err)
+	}
+	if active.Claimed {
+		return domain.ErrConflict
+	}
+	if int(active.Version) != version {
+		return &domain.TransferVersionError{Version: int(active.Version)}
+	}
+	// Free and of this version: it was opened after the claim looked, under
+	// a nameplate that had just come free. To that claim it was not there.
+	return domain.ErrNotFound
 }
 
 func (r *SecretRepo) GetTransfer(ctx context.Context, transferID string) (*domain.Transfer, error) {
@@ -94,9 +113,10 @@ func (r *SecretRepo) GetTransfer(ctx context.Context, transferID string) (*domai
 	return transferFromRow(row), nil
 }
 
-func (r *SecretRepo) AnswerTransfer(ctx context.Context, transferID string, share, confirmation []byte, now time.Time) (bool, error) {
+func (r *SecretRepo) AnswerTransfer(ctx context.Context, transferID string, share, ciphertext, confirmation []byte, now time.Time) (bool, error) {
 	n, err := r.q.AnswerTransfer(ctx, dbsqlc.AnswerTransferParams{
 		AnswerShare:        share,
+		AnswerCt:           ciphertext,
 		AnswerConfirmation: confirmation,
 		TransferID:         transferID,
 		NowAt:              timestamptz(now),
@@ -148,8 +168,11 @@ func transferFromRow(row dbsqlc.CodeTransfer) *domain.Transfer {
 		Nameplate:          int(row.Nameplate),
 		SenderTokenHash:    row.SenderTokenHash,
 		ReceiverTokenHash:  row.ReceiverTokenHash.String,
+		Version:            int(row.Version),
 		Offer:              row.Offer,
+		OfferEK:            row.OfferEk,
 		AnswerShare:        row.AnswerShare,
+		AnswerCT:           row.AnswerCt,
 		AnswerConfirmation: row.AnswerConfirmation,
 		Delivery:           row.Delivery,
 		CloseReason:        row.CloseReason.String,

@@ -43,14 +43,26 @@ type reply struct {
 	body   []byte
 }
 
-// server returns the API of the server under test, or skips the test.
+// server returns the API of the server under test, or skips the test. The
+// test runs in parallel with the others that ask for it.
 func server(t *testing.T) api {
+	t.Helper()
+	a := serverInTurn(t)
+	t.Parallel()
+	return a
+}
+
+// serverInTurn is server for a test that runs by itself, before the
+// parallel ones start. A transfer that is open while those run holds one of
+// the 999 nameplates, and TestClaimsNeedAValidOpenNameplate counts on one of
+// them being free; a test that takes its turn and ends its transfers adds
+// nothing to that chance.
+func serverInTurn(t *testing.T) api {
 	t.Helper()
 	base := strings.TrimRight(os.Getenv("SECRETLI_SERVER"), "/")
 	if base == "" {
 		t.Skip("set SECRETLI_SERVER to the server under test")
 	}
-	t.Parallel()
 	return api{t: t, base: base}
 }
 

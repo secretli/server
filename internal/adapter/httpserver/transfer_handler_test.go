@@ -23,7 +23,8 @@ import (
 
 // transferMockRepo mirrors the Postgres transfer semantics in memory: a free
 // nameplate (the smallest, where Postgres draws one at random, so that the
-// tests here can predict it), one claim, legs written once in order.
+// tests here can predict it), one claim by a receiver of the transfer's
+// version, legs written once in order.
 type transferMockRepo struct {
 	mu        sync.Mutex
 	transfers map[string]domain.Transfer
@@ -63,7 +64,7 @@ func (m *transferMockRepo) CreateTransfer(_ context.Context, t *domain.Transfer,
 	return domain.ErrConflict
 }
 
-func (m *transferMockRepo) ClaimTransfer(_ context.Context, nameplate int, receiverTokenHash string, now time.Time) (*domain.Transfer, error) {
+func (m *transferMockRepo) ClaimTransfer(_ context.Context, nameplate, version int, receiverTokenHash string, now time.Time) (*domain.Transfer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, t := range m.transfers {
@@ -72,6 +73,9 @@ func (m *transferMockRepo) ClaimTransfer(_ context.Context, nameplate int, recei
 		}
 		if t.Claimed() {
 			return nil, domain.ErrConflict
+		}
+		if t.Version != version {
+			return nil, &domain.TransferVersionError{Version: t.Version}
 		}
 		t.ReceiverTokenHash = receiverTokenHash
 		m.transfers[id] = t
@@ -90,14 +94,14 @@ func (m *transferMockRepo) GetTransfer(_ context.Context, transferID string) (*d
 	return &t, nil
 }
 
-func (m *transferMockRepo) AnswerTransfer(_ context.Context, transferID string, share, confirmation []byte, now time.Time) (bool, error) {
+func (m *transferMockRepo) AnswerTransfer(_ context.Context, transferID string, share, ciphertext, confirmation []byte, now time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t, ok := m.transfers[transferID]
 	if !ok || !m.active(t, now) || !t.Claimed() || t.Answered() {
 		return false, nil
 	}
-	t.AnswerShare, t.AnswerConfirmation = share, confirmation
+	t.AnswerShare, t.AnswerCT, t.AnswerConfirmation = share, ciphertext, confirmation
 	m.transfers[transferID] = t
 	return true, nil
 }
