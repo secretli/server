@@ -11,19 +11,49 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const activeTransferOnNameplate = `-- name: ActiveTransferOnNameplate :one
+SELECT (receiver_token_hash IS NOT NULL)::BOOLEAN AS claimed,
+       version
+FROM code_transfers
+WHERE nameplate = $1
+  AND closed_at IS NULL
+  AND expires_at > $2
+`
+
+type ActiveTransferOnNameplateParams struct {
+	Nameplate int32
+	NowAt     pgtype.Timestamptz
+}
+
+type ActiveTransferOnNameplateRow struct {
+	Claimed bool
+	Version int16
+}
+
+// What a claim that took nothing ran into, if anything: at most one
+// transfer is active under a nameplate.
+func (q *Queries) ActiveTransferOnNameplate(ctx context.Context, arg ActiveTransferOnNameplateParams) (ActiveTransferOnNameplateRow, error) {
+	row := q.db.QueryRow(ctx, activeTransferOnNameplate, arg.Nameplate, arg.NowAt)
+	var i ActiveTransferOnNameplateRow
+	err := row.Scan(&i.Claimed, &i.Version)
+	return i, err
+}
+
 const answerTransfer = `-- name: AnswerTransfer :execrows
 UPDATE code_transfers
 SET answer_share        = $1,
-    answer_confirmation = $2
-WHERE transfer_id = $3
+    answer_ct           = $2,
+    answer_confirmation = $3
+WHERE transfer_id = $4
   AND answer_share IS NULL
   AND receiver_token_hash IS NOT NULL
   AND closed_at IS NULL
-  AND expires_at > $4
+  AND expires_at > $5
 `
 
 type AnswerTransferParams struct {
 	AnswerShare        []byte
+	AnswerCt           []byte
 	AnswerConfirmation []byte
 	TransferID         string
 	NowAt              pgtype.Timestamptz
@@ -33,6 +63,7 @@ type AnswerTransferParams struct {
 func (q *Queries) AnswerTransfer(ctx context.Context, arg AnswerTransferParams) (int64, error) {
 	result, err := q.db.Exec(ctx, answerTransfer,
 		arg.AnswerShare,
+		arg.AnswerCt,
 		arg.AnswerConfirmation,
 		arg.TransferID,
 		arg.NowAt,
@@ -47,20 +78,30 @@ const claimTransfer = `-- name: ClaimTransfer :one
 UPDATE code_transfers
 SET receiver_token_hash = $1
 WHERE nameplate = $2
+  AND version = $3
   AND receiver_token_hash IS NULL
   AND closed_at IS NULL
-  AND expires_at > $3
-RETURNING transfer_id, nameplate, sender_token_hash, receiver_token_hash, offer, answer_share, answer_confirmation, delivery, close_reason, created_at, expires_at, closed_at
+  AND expires_at > $4
+RETURNING transfer_id, nameplate, sender_token_hash, receiver_token_hash, offer, answer_share, answer_confirmation, delivery, close_reason, created_at, expires_at, closed_at, version, offer_ek, answer_ct
 `
 
 type ClaimTransferParams struct {
 	ReceiverTokenHash pgtype.Text
 	Nameplate         int32
+	Version           int16
 	NowAt             pgtype.Timestamptz
 }
 
+// Hands the transfer under a nameplate to a receiver of its version. One of
+// another version is left alone: its claim stays free for a receiver that
+// speaks it.
 func (q *Queries) ClaimTransfer(ctx context.Context, arg ClaimTransferParams) (CodeTransfer, error) {
-	row := q.db.QueryRow(ctx, claimTransfer, arg.ReceiverTokenHash, arg.Nameplate, arg.NowAt)
+	row := q.db.QueryRow(ctx, claimTransfer,
+		arg.ReceiverTokenHash,
+		arg.Nameplate,
+		arg.Version,
+		arg.NowAt,
+	)
 	var i CodeTransfer
 	err := row.Scan(
 		&i.TransferID,
@@ -75,31 +116,11 @@ func (q *Queries) ClaimTransfer(ctx context.Context, arg ClaimTransferParams) (C
 		&i.CreatedAt,
 		&i.ExpiresAt,
 		&i.ClosedAt,
+		&i.Version,
+		&i.OfferEk,
+		&i.AnswerCt,
 	)
 	return i, err
-}
-
-const claimedTransferExists = `-- name: ClaimedTransferExists :one
-SELECT EXISTS (
-    SELECT 1
-    FROM code_transfers
-    WHERE nameplate = $1
-      AND receiver_token_hash IS NOT NULL
-      AND closed_at IS NULL
-      AND expires_at > $2
-)
-`
-
-type ClaimedTransferExistsParams struct {
-	Nameplate int32
-	NowAt     pgtype.Timestamptz
-}
-
-func (q *Queries) ClaimedTransferExists(ctx context.Context, arg ClaimedTransferExistsParams) (bool, error) {
-	row := q.db.QueryRow(ctx, claimedTransferExists, arg.Nameplate, arg.NowAt)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
 }
 
 const closeExpiredActiveTransfers = `-- name: CloseExpiredActiveTransfers :exec
@@ -143,12 +164,14 @@ INSERT INTO code_transfers (
     transfer_id,
     nameplate,
     sender_token_hash,
+    version,
     offer,
+    offer_ek,
     created_at,
     expires_at
 )
 VALUES (
-    $1, $2, $3, $4, $5, $6
+    $1, $2, $3, $4, $5, $6, $7, $8
 )
 `
 
@@ -156,7 +179,9 @@ type CreateTransferParams struct {
 	TransferID      string
 	Nameplate       int32
 	SenderTokenHash string
+	Version         int16
 	Offer           []byte
+	OfferEk         []byte
 	CreatedAt       pgtype.Timestamptz
 	ExpiresAt       pgtype.Timestamptz
 }
@@ -166,7 +191,9 @@ func (q *Queries) CreateTransfer(ctx context.Context, arg CreateTransferParams) 
 		arg.TransferID,
 		arg.Nameplate,
 		arg.SenderTokenHash,
+		arg.Version,
 		arg.Offer,
+		arg.OfferEk,
 		arg.CreatedAt,
 		arg.ExpiresAt,
 	)
@@ -214,7 +241,7 @@ func (q *Queries) DeliverTransfer(ctx context.Context, arg DeliverTransferParams
 }
 
 const getTransfer = `-- name: GetTransfer :one
-SELECT transfer_id, nameplate, sender_token_hash, receiver_token_hash, offer, answer_share, answer_confirmation, delivery, close_reason, created_at, expires_at, closed_at
+SELECT transfer_id, nameplate, sender_token_hash, receiver_token_hash, offer, answer_share, answer_confirmation, delivery, close_reason, created_at, expires_at, closed_at, version, offer_ek, answer_ct
 FROM code_transfers
 WHERE transfer_id = $1
 `
@@ -235,6 +262,9 @@ func (q *Queries) GetTransfer(ctx context.Context, transferID string) (CodeTrans
 		&i.CreatedAt,
 		&i.ExpiresAt,
 		&i.ClosedAt,
+		&i.Version,
+		&i.OfferEk,
+		&i.AnswerCt,
 	)
 	return i, err
 }

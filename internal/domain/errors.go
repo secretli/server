@@ -1,6 +1,9 @@
 package domain
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	ErrNotFound  = errors.New("not found")
@@ -38,3 +41,14 @@ type WrongBlobTokenError struct {
 func (e *WrongBlobTokenError) Error() string { return "wrong blob token" }
 
 func (e *WrongBlobTokenError) Is(target error) bool { return target == ErrForbidden }
+
+// TransferVersionError is a claim for a transfer of another version than
+// the claimant speaks. The transfer stays unclaimed.
+type TransferVersionError struct {
+	// Version is the transfer's.
+	Version int
+}
+
+func (e *TransferVersionError) Error() string {
+	return fmt.Sprintf("the transfer is of version %d", e.Version)
+}

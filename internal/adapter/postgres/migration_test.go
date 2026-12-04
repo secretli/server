@@ -82,7 +82,7 @@ func TestMigration_AppliesRollsBackAndAppliesAgain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current version: %v", err)
 	}
-	if version != 7 {
+	if version != 8 {
 		t.Errorf("version = %d, want every migration", version)
 	}
 	assertSchema(true, "migrating up")

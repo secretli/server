@@ -26,6 +26,12 @@ const (
 	// transferRecheckInterval bounds how long a notification that never
 	// arrives (the listener is down or reconnecting) can delay a long-poll.
 	transferRecheckInterval = 5 * time.Second
+
+	// Why a claim was refused over the transfer's version, as details.reason
+	// of the answer: the claimant is the side that has to update, or the
+	// sender is.
+	transferClientTooOld = "client_too_old"
+	transferPeerTooOld   = "peer_too_old"
 )
 
 // TransferEvents wakes long-polls when a transfer changes on any replica.
@@ -46,6 +52,12 @@ func (noTransferEvents) Subscribe(string) (<-chan struct{}, func()) { return nil
 // sender delivers the sealed link. Each leg is written once with POST and
 // waited for with a GET long-poll. The server never sees the code or the
 // link.
+//
+// A transfer has a version, the sender's. In version 2 the offer also
+// carries an ML-KEM encapsulation key and the answer a ciphertext; the relay
+// checks their sizes and passes them on like the shares. A receiver gets
+// only a transfer of the version it speaks: the other one is refused with
+// the word to update, and stays unclaimed.
 type TransferHandler struct {
 	repo            domain.TransferRepo
 	events          TransferEvents
@@ -56,14 +68,22 @@ type TransferHandler struct {
 type createTransferRequest struct {
 	TransferID string `json:"transfer_id"`
 	Offer      string `json:"offer"`
+	// Version is the hand-over's; a request without it speaks version 1.
+	Version *int `json:"version"`
+	// EK is the sender's encapsulation key, in version 2.
+	EK string `json:"ek"`
 }
 
 type claimTransferRequest struct {
 	Nameplate int `json:"nameplate"`
+	// Version is the one the receiver speaks; without it, version 1.
+	Version *int `json:"version"`
 }
 
 type transferAnswerRequest struct {
-	Share        string `json:"share"`
+	Share string `json:"share"`
+	// CT is the receiver's ciphertext, in a version 2 transfer.
+	CT           string `json:"ct"`
 	Confirmation string `json:"confirmation"`
 }
 
@@ -95,9 +115,23 @@ func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
 	if !domain.ValidToken(req.TransferID) {
 		return apperrors.BadRequestError("transfer_id must be 32 bytes of unpadded base64url")
 	}
+	version, ok := requestedTransferVersion(req.Version)
+	if !ok {
+		return apperrors.BadRequestError("version must be 1 or 2")
+	}
 	offer, err := decodeTransferValue(req.Offer, domain.TransferShareBytes)
 	if err != nil {
 		return apperrors.BadRequestError("offer must be 32 bytes of unpadded base64url")
+	}
+	var encapsulationKey []byte
+	switch {
+	case version == domain.TransferVersion2:
+		encapsulationKey, err = decodeTransferValue(req.EK, domain.TransferEncapsulationKeyBytes)
+		if err != nil {
+			return apperrors.BadRequestError("ek must be 1184 bytes of unpadded base64url")
+		}
+	case req.EK != "":
+		return apperrors.BadRequestError("ek belongs to version 2")
 	}
 	senderToken, err := newRetrievalSessionToken()
 	if err != nil {
@@ -108,7 +142,9 @@ func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
 	transfer := &domain.Transfer{
 		TransferID:      req.TransferID,
 		SenderTokenHash: tokencrypto.TokenHash(senderToken),
+		Version:         version,
 		Offer:           offer,
+		OfferEK:         encapsulationKey,
 		CreatedAt:       now,
 		ExpiresAt:       now.Add(transferTTL),
 	}
@@ -131,7 +167,9 @@ func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
 }
 
 // ClaimTransfer joins the transfer under a nameplate and returns the offer
-// the receiver answers.
+// the receiver answers. A transfer of another version than the receiver's is
+// refused and stays unclaimed, so that the same code still works once the
+// side that is behind has updated.
 func (h *TransferHandler) ClaimTransfer(c *echo.Context) error {
 	var req claimTransferRequest
 	if err := c.Bind(&req); err != nil {
@@ -140,32 +178,47 @@ func (h *TransferHandler) ClaimTransfer(c *echo.Context) error {
 	if req.Nameplate < 1 || req.Nameplate > maxTransferNameplate {
 		return apperrors.BadRequestError("invalid nameplate")
 	}
+	version, ok := requestedTransferVersion(req.Version)
+	if !ok {
+		return apperrors.BadRequestError("version must be 1 or 2")
+	}
 	receiverToken, err := newRetrievalSessionToken()
 	if err != nil {
 		return apperrors.InternalError("failed to claim transfer", err)
 	}
 
-	transfer, err := h.repo.ClaimTransfer(c.Request().Context(), req.Nameplate, tokencrypto.TokenHash(receiverToken), time.Now())
+	transfer, err := h.repo.ClaimTransfer(c.Request().Context(), req.Nameplate, version, tokencrypto.TokenHash(receiverToken), time.Now())
 	if errors.Is(err, domain.ErrNotFound) {
 		return apperrors.NotFoundError("no active transfer with this nameplate")
 	}
 	if errors.Is(err, domain.ErrConflict) {
 		return apperrors.ConflictError("transfer already claimed")
 	}
+	if other, ok := errors.AsType[*domain.TransferVersionError](err); ok {
+		return transferVersionRefused(version, other.Version)
+	}
 	if err != nil {
 		return apperrors.InternalError("failed to claim transfer", err)
 	}
 
-	return c.JSON(http.StatusOK, map[string]any{
+	answer := map[string]any{
 		"transfer_id":    transfer.TransferID,
 		"receiver_token": receiverToken,
 		"offer":          encodeTransferValue(transfer.Offer),
 		"expires_at":     transfer.ExpiresAt.UTC().Format(time.RFC3339),
-	})
+	}
+	// Version 1 is answered as it always was. Version 2 names itself and
+	// adds the sender's encapsulation key.
+	if transfer.Version == domain.TransferVersion2 {
+		answer["version"] = transfer.Version
+		answer["ek"] = encodeTransferValue(transfer.OfferEK)
+	}
+	return c.JSON(http.StatusOK, answer)
 }
 
-// PostAnswer stores the receiver's PAKE share and confirmation tag. An
-// identical retry succeeds; a different answer is refused.
+// PostAnswer stores the receiver's PAKE share and confirmation tag, and in a
+// version 2 transfer its ciphertext. An identical retry succeeds; a
+// different answer is refused.
 func (h *TransferHandler) PostAnswer(c *echo.Context) error {
 	transfer, err := h.authenticate(c, domain.TransferSideReceiver)
 	if err != nil {
@@ -183,13 +236,26 @@ func (h *TransferHandler) PostAnswer(c *echo.Context) error {
 	if err != nil {
 		return apperrors.BadRequestError("confirmation must be 32 bytes of unpadded base64url")
 	}
+	var ciphertext []byte
+	switch {
+	case transfer.Version == domain.TransferVersion2:
+		ciphertext, err = decodeTransferValue(req.CT, domain.TransferCiphertextBytes)
+		if err != nil {
+			return apperrors.BadRequestError("ct must be 1088 bytes of unpadded base64url")
+		}
+	case req.CT != "":
+		return apperrors.BadRequestError("ct belongs to a version 2 transfer")
+	}
 
 	return h.writeOnce(c, transfer,
 		func(t *domain.Transfer) (bool, bool) {
-			return t.Answered(), bytes.Equal(t.AnswerShare, share) && bytes.Equal(t.AnswerConfirmation, confirmation)
+			same := bytes.Equal(t.AnswerShare, share) &&
+				bytes.Equal(t.AnswerCT, ciphertext) &&
+				bytes.Equal(t.AnswerConfirmation, confirmation)
+			return t.Answered(), same
 		},
 		func(ctx context.Context, now time.Time) (bool, error) {
-			return h.repo.AnswerTransfer(ctx, transfer.TransferID, share, confirmation, now)
+			return h.repo.AnswerTransfer(ctx, transfer.TransferID, share, ciphertext, confirmation, now)
 		},
 	)
 }
@@ -204,10 +270,14 @@ func (h *TransferHandler) AwaitAnswer(c *echo.Context) error {
 	if answered == nil || err != nil {
 		return h.awaitFailed(c, err)
 	}
-	return c.JSON(http.StatusOK, map[string]any{
+	answer := map[string]any{
 		"share":        encodeTransferValue(answered.AnswerShare),
 		"confirmation": encodeTransferValue(answered.AnswerConfirmation),
-	})
+	}
+	if answered.Version == domain.TransferVersion2 {
+		answer["ct"] = encodeTransferValue(answered.AnswerCT)
+	}
+	return c.JSON(http.StatusOK, answer)
 }
 
 // PostDelivery stores the sealed link once the transfer is answered, which
@@ -409,6 +479,34 @@ func (h *TransferHandler) authenticate(c *echo.Context, side string) (*domain.Tr
 		return nil, apperrors.ForbiddenError("only the " + side + " does this")
 	}
 	return transfer, nil
+}
+
+// requestedTransferVersion is the version a request speaks: the one it
+// names, or version 1, which is from before requests named one.
+func requestedTransferVersion(named *int) (int, bool) {
+	if named == nil {
+		return domain.TransferVersion1, true
+	}
+	return *named, domain.ValidTransferVersion(*named)
+}
+
+// transferVersionRefused answers a claim for a transfer of another version
+// than the claimant's, and says which side has to update. It is a 400
+// because that is the one status the clients from before versions pass on
+// with the server's own words instead of theirs, so the message is written
+// for the person reading it.
+func transferVersionRefused(claimant, transfer int) error {
+	reason := transferPeerTooOld
+	message := "the other device runs an outdated secretli: ask them to update and send a new code"
+	if claimant < transfer {
+		reason = transferClientTooOld
+		message = "this version of secretli is too old to hand over links with a code: update it, then try again"
+	}
+	return &apperrors.Error{
+		Type:    apperrors.BadRequest,
+		Message: message,
+		Context: map[string]any{"reason": reason},
+	}
 }
 
 func decodeTransferValue(value string, size int) ([]byte, error) {

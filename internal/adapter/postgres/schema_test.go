@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -306,5 +307,74 @@ func TestSchema_RefusesInconsistentUploads(t *testing.T) {
 	// A finished upload may outlive its secret.
 	if err := insert("abandoned", nil, "abandoned", ptr(now)); err != nil {
 		t.Errorf("an abandoned upload without its secret: %v", err)
+	}
+}
+
+func TestSchema_RefusesInconsistentTransfers(t *testing.T) {
+	pool := setupTestDB(t)
+	ctx := context.Background()
+	now := moment(time.Now())
+
+	// A claimed transfer of the given version under a nameplate of its own;
+	// answered says whether the receiver's share and tag are there.
+	insert := func(nameplate, version int, ek []byte, answered bool, ct []byte) error {
+		var share, confirmation []byte
+		if answered {
+			share, confirmation = testAnswerShare, testConfirmation
+		}
+		_, err := pool.Exec(ctx, `
+			INSERT INTO code_transfers (transfer_id, nameplate, sender_token_hash, receiver_token_hash, version,
+				offer, offer_ek, answer_share, answer_confirmation, answer_ct, created_at, expires_at)
+			VALUES ($1, $2, 's', 'r', $3, $4, $5, $6, $7, $8, $9, $10)`,
+			fmt.Sprintf("transfer-%d", nameplate), nameplate, version, testOffer, ek, share, confirmation, ct, now, now.Add(10*time.Minute))
+		return err
+	}
+
+	for i, tc := range []struct {
+		name     string
+		version  int
+		ek       []byte
+		answered bool
+		ct       []byte
+	}{
+		{"a version 1 offer", 1, nil, false, nil},
+		{"a version 1 answer", 1, nil, true, nil},
+		{"a version 2 offer", 2, testEncapsulationKey, false, nil},
+		{"a version 2 answer", 2, testEncapsulationKey, true, testCiphertext},
+	} {
+		if err := insert(i+1, tc.version, tc.ek, tc.answered, tc.ct); err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+
+	// Each case breaks one rule and no other.
+	for i, tc := range []struct {
+		name       string
+		version    int
+		ek         []byte
+		answered   bool
+		ct         []byte
+		constraint string
+	}{
+		{"version 0", 0, nil, false, nil, "code_transfers_known_version"},
+		{"version 3", 3, nil, false, nil, "code_transfers_known_version"},
+		{"a version 1 offer with an encapsulation key", 1, testEncapsulationKey, false, nil, "code_transfers_offer_ek_in_version_2"},
+		{"a version 2 offer without its encapsulation key", 2, nil, false, nil, "code_transfers_offer_ek_in_version_2"},
+		{"a version 1 answer with a ciphertext", 1, nil, true, testCiphertext, "code_transfers_answer_ct_in_version_2"},
+		{"a version 2 answer without its ciphertext", 2, testEncapsulationKey, true, nil, "code_transfers_answer_ct_in_version_2"},
+		{"a ciphertext without the answer it belongs to", 2, testEncapsulationKey, false, testCiphertext, "code_transfers_answer_ct_in_version_2"},
+	} {
+		assertViolates(t, insert(100+i, tc.version, tc.ek, tc.answered, tc.ct), tc.constraint, tc.name)
+	}
+
+	// An insert that names no version, as a server from before the column
+	// sends it, is a version 1 transfer.
+	var version int
+	err := pool.QueryRow(ctx, `
+		INSERT INTO code_transfers (transfer_id, nameplate, sender_token_hash, offer, created_at, expires_at)
+		VALUES ('unnamed', 200, 's', $1, $2, $3)
+		RETURNING version`, testOffer, now, now.Add(10*time.Minute)).Scan(&version)
+	if err != nil || version != 1 {
+		t.Errorf("a transfer inserted without a version: version %d, %v; want 1", version, err)
 	}
 }
