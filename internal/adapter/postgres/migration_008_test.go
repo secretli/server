@@ -280,9 +280,10 @@ func TestMigration_008LeavesAServerFromBeforeItRunning(t *testing.T) {
 	older.housekeeping(2, now)
 	older.exec("v7_star", 1, "done-before")
 
-	// The newer server migrates on a connection of its own.
-	if err := migrator.Migrate(ctx); err != nil {
-		t.Fatalf("migrate: %v", err)
+	// The newer server migrates on a connection of its own, to 8: what came
+	// after was for a rollout from 8.
+	if err := migrator.MigrateTo(ctx, 8); err != nil {
+		t.Fatalf("migrate to 8: %v", err)
 	}
 
 	// The older one finishes what it had and takes new transfers.
