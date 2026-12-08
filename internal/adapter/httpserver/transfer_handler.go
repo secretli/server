@@ -53,11 +53,13 @@ func (noTransferEvents) Subscribe(string) (<-chan struct{}, func()) { return nil
 // waited for with a GET long-poll. The server never sees the code or the
 // link.
 //
-// A transfer has a version, the sender's. In version 2 the offer also
-// carries an ML-KEM encapsulation key and the answer a ciphertext; the relay
-// checks their sizes and passes them on like the shares. A receiver gets
-// only a transfer of the version it speaks: the other one is refused with
-// the word to update, and stays unclaimed.
+// The hand-over is version 2: the offer also carries an ML-KEM
+// encapsulation key and the answer a ciphertext, whose sizes the relay
+// checks before it passes them on like the shares. Opening or claiming a
+// transfer without naming version 2 is refused with the word to update,
+// before a nameplate is looked at. A version 1 transfer opened before that
+// can still run to its end: a claim of version 2 is refused with the word
+// that the sender is behind, and the transfer stays unclaimed.
 type TransferHandler struct {
 	repo            domain.TransferRepo
 	events          TransferEvents
@@ -68,7 +70,8 @@ type TransferHandler struct {
 type createTransferRequest struct {
 	TransferID string `json:"transfer_id"`
 	Offer      string `json:"offer"`
-	// Version is the hand-over's; a request without it speaks version 1.
+	// Version is the hand-over's; a request without it is from a client
+	// of version 1.
 	Version *int `json:"version"`
 	// EK is the sender's encapsulation key, in version 2.
 	EK string `json:"ek"`
@@ -115,23 +118,17 @@ func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
 	if !domain.ValidToken(req.TransferID) {
 		return apperrors.BadRequestError("transfer_id must be 32 bytes of unpadded base64url")
 	}
-	version, ok := requestedTransferVersion(req.Version)
-	if !ok {
-		return apperrors.BadRequestError("version must be 1 or 2")
+	version, err := takenTransferVersion(req.Version)
+	if err != nil {
+		return err
 	}
 	offer, err := decodeTransferValue(req.Offer, domain.TransferShareBytes)
 	if err != nil {
 		return apperrors.BadRequestError("offer must be 32 bytes of unpadded base64url")
 	}
-	var encapsulationKey []byte
-	switch {
-	case version == domain.TransferVersion2:
-		encapsulationKey, err = decodeTransferValue(req.EK, domain.TransferEncapsulationKeyBytes)
-		if err != nil {
-			return apperrors.BadRequestError("ek must be 1184 bytes of unpadded base64url")
-		}
-	case req.EK != "":
-		return apperrors.BadRequestError("ek belongs to version 2")
+	encapsulationKey, err := decodeTransferValue(req.EK, domain.TransferEncapsulationKeyBytes)
+	if err != nil {
+		return apperrors.BadRequestError("ek must be 1184 bytes of unpadded base64url")
 	}
 	senderToken, err := newRetrievalSessionToken()
 	if err != nil {
@@ -167,9 +164,10 @@ func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
 }
 
 // ClaimTransfer joins the transfer under a nameplate and returns the offer
-// the receiver answers. A transfer of another version than the receiver's is
-// refused and stays unclaimed, so that the same code still works once the
-// side that is behind has updated.
+// the receiver answers. A claim that does not name version 2 is refused
+// before the nameplate is looked at, so it learns nothing about it. A
+// version 1 transfer, opened before the relay stopped taking them, is
+// refused to a version 2 claim and stays unclaimed.
 func (h *TransferHandler) ClaimTransfer(c *echo.Context) error {
 	var req claimTransferRequest
 	if err := c.Bind(&req); err != nil {
@@ -178,9 +176,9 @@ func (h *TransferHandler) ClaimTransfer(c *echo.Context) error {
 	if req.Nameplate < 1 || req.Nameplate > maxTransferNameplate {
 		return apperrors.BadRequestError("invalid nameplate")
 	}
-	version, ok := requestedTransferVersion(req.Version)
-	if !ok {
-		return apperrors.BadRequestError("version must be 1 or 2")
+	version, err := takenTransferVersion(req.Version)
+	if err != nil {
+		return err
 	}
 	receiverToken, err := newRetrievalSessionToken()
 	if err != nil {
@@ -481,17 +479,27 @@ func (h *TransferHandler) authenticate(c *echo.Context, side string) (*domain.Tr
 	return transfer, nil
 }
 
-// requestedTransferVersion is the version a request speaks: the one it
-// names, or version 1, which is from before requests named one.
-func requestedTransferVersion(named *int) (int, bool) {
-	if named == nil {
-		return domain.TransferVersion1, true
+// takenTransferVersion is the version a request speaks, if the relay takes
+// it for a new transfer or a claim: version 2. A request that names version
+// 1, or none, as requests did before they named one, is told to update; a
+// version nobody speaks is refused for what it is.
+func takenTransferVersion(named *int) (int, error) {
+	version := domain.TransferVersion1
+	if named != nil {
+		version = *named
 	}
-	return *named, domain.ValidTransferVersion(*named)
+	switch version {
+	case domain.TransferVersion2:
+		return version, nil
+	case domain.TransferVersion1:
+		return 0, transferVersionRefused(version, domain.TransferVersion2)
+	default:
+		return 0, apperrors.BadRequestError("version must be 2")
+	}
 }
 
-// transferVersionRefused answers a claim for a transfer of another version
-// than the claimant's, and says which side has to update. It is a 400
+// transferVersionRefused answers a request of another version than the
+// relay or the transfer takes, and says which side has to update. It is a 400
 // because that is the one status the clients from before versions pass on
 // with the server's own words instead of theirs, so the message is written
 // for the person reading it.

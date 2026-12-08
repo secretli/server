@@ -6,10 +6,12 @@ import (
 	"testing"
 )
 
-// The relay speaks two versions of handing a link over with a code. The
-// tests in transfers_test.go are a version 1 client's, which names no
-// version; these are a version 2 client's, and what happens where the two
-// meet.
+// The relay speaks version 2 of handing a link over with a code, whose
+// offer carries an encapsulation key and whose answer a ciphertext. A client
+// of version 1 names no version, or version 1: it is told to update, and
+// nothing is opened or claimed for it. (A version 1 transfer the relay
+// opened before it stopped doing so is the handler tests' to check: from
+// outside, there is no way to make one any more.)
 
 const (
 	encapsulationKeyBytes = 1184
@@ -54,7 +56,7 @@ func (a api) endTransfer(id, senderToken string) {
 	}
 }
 
-func claim(nameplate int) map[string]int { return map[string]int{"nameplate": nameplate} }
+func claim(nameplate int) map[string]int { return claimAs(nameplate, 2) }
 
 func claimAs(nameplate, version int) map[string]int {
 	return map[string]int{"nameplate": nameplate, "version": version}
@@ -129,8 +131,6 @@ func TestAnEncapsulationKeyAndACiphertextBelongToVersion2AtTheirSizes(t *testing
 		"version 2 with a key one byte short": {"version": 2, "ek": b64(randomBytes(t, encapsulationKeyBytes-1))},
 		"version 2 with a key one byte long":  {"version": 2, "ek": b64(randomBytes(t, encapsulationKeyBytes+1))},
 		"version 2 with a padded key":         {"version": 2, "ek": key + "="},
-		"version 1 with a key":                {"version": 1, "ek": key},
-		"no version with a key":               {"ek": key},
 		"version 0":                           {"version": 0},
 		"version 3":                           {"version": 3, "ek": key},
 		"a version written as a string":       {"version": "2", "ek": key},
@@ -139,6 +139,17 @@ func TestAnEncapsulationKeyAndACiphertextBelongToVersion2AtTheirSizes(t *testing
 		offer := map[string]any{"transfer_id": b64(randomBytes(t, 32)), "offer": b64(randomBytes(t, 32))}
 		maps.Copy(offer, extra)
 		a.post("/api/v1/transfers", nil, offer).refusedFor(t, "open "+what, "")
+	}
+	// Nor do these, from a client that is behind and is told so.
+	for what, extra := range map[string]map[string]any{
+		"without a version":     {},
+		"version 1":             {"version": 1},
+		"version 1 with a key":  {"version": 1, "ek": key},
+		"no version with a key": {"ek": key},
+	} {
+		offer := map[string]any{"transfer_id": b64(randomBytes(t, 32)), "offer": b64(randomBytes(t, 32))}
+		maps.Copy(offer, extra)
+		a.post("/api/v1/transfers", nil, offer).refusedFor(t, "open "+what, "client_too_old")
 	}
 
 	// A version 2 answer needs its ciphertext. A refused answer is not the
@@ -156,30 +167,17 @@ func TestAnEncapsulationKeyAndACiphertextBelongToVersion2AtTheirSizes(t *testing
 	answer["ct"] = b64(randomBytes(t, ciphertextBytes))
 	a.leg(http.MethodPost, id, "answer", claimed.ReceiverToken, answer).expect(t, "the whole answer", http.StatusNoContent, nil)
 
-	// A version 1 answer has none.
-	oldID, _, oldOpened := a.openTransfer()
-	defer a.endTransfer(oldID, oldOpened.SenderToken)
-	var oldClaimed claimedTransfer
-	a.post("/api/v1/transfers/claim", nil, claim(oldOpened.Nameplate)).expect(t, "claim the version 1 transfer", http.StatusOK, &oldClaimed)
-	a.leg(http.MethodPost, oldID, "answer", oldClaimed.ReceiverToken, answer).refusedFor(t, "a version 1 answer with a ciphertext", "")
-	delete(answer, "ct")
-	a.leg(http.MethodPost, oldID, "answer", oldClaimed.ReceiverToken, answer).expect(t, "the version 1 answer", http.StatusNoContent, nil)
-	var got map[string]string
-	a.leg(http.MethodGet, oldID, "answer", oldOpened.SenderToken, nil).expect(t, "sender reads the version 1 answer", http.StatusOK, &got)
-	if !maps.Equal(got, answer) {
-		t.Error("the version 1 answer came back changed, or with other members than share and confirmation")
-	}
 }
 
-func TestAClaimOfATransferOfTheOtherVersionIsRefusedAndNotSpent(t *testing.T) {
+func TestAnOlderReceiverIsToldToUpdateAndTheClaimIsNotSpent(t *testing.T) {
 	a := serverInTurn(t)
 
-	// A version 2 transfer and a receiver that is behind: one from before
-	// versions names none, a later one names its own. It is the one to
-	// update, and the same code works once it has.
+	// A receiver that is behind: one from before versions names none, a
+	// later one names its own. It is the one to update, and the same code
+	// works once it has.
 	id, _, _, opened := a.openTransferV2()
 	defer a.endTransfer(id, opened.SenderToken)
-	a.post("/api/v1/transfers/claim", nil, claim(opened.Nameplate)).
+	a.post("/api/v1/transfers/claim", nil, map[string]int{"nameplate": opened.Nameplate}).
 		refusedFor(t, "a claim that names no version, for a version 2 transfer", "client_too_old")
 	a.post("/api/v1/transfers/claim", nil, claimAs(opened.Nameplate, 1)).
 		refusedFor(t, "a version 1 claim for a version 2 transfer", "client_too_old")
@@ -190,18 +188,10 @@ func TestAClaimOfATransferOfTheOtherVersionIsRefusedAndNotSpent(t *testing.T) {
 		t.Errorf("claimed %q, want %q", claimed.TransferID, id)
 	}
 
-	// A version 1 transfer and a version 2 receiver: now the sender is the
-	// one behind, and its transfer stays there for a receiver like it.
-	oldID, _, oldOpened := a.openTransfer()
-	defer a.endTransfer(oldID, oldOpened.SenderToken)
-	a.post("/api/v1/transfers/claim", nil, claimAs(oldOpened.Nameplate, 2)).
-		refusedFor(t, "a version 2 claim for a version 1 transfer", "peer_too_old")
-	var oldClaimed claimedTransfer
-	a.post("/api/v1/transfers/claim", nil, claim(oldOpened.Nameplate)).
-		expect(t, "the version 1 claim after a refused one", http.StatusOK, &oldClaimed)
-	if oldClaimed.TransferID != oldID {
-		t.Errorf("claimed %q, want %q", oldClaimed.TransferID, oldID)
-	}
+	// The claim of an older receiver is refused before the nameplate is
+	// looked at: for a taken one it hears the same as for a free one.
+	a.post("/api/v1/transfers/claim", nil, map[string]int{"nameplate": opened.Nameplate}).
+		refusedFor(t, "a claim that names no version, for a taken transfer", "client_too_old")
 
 	// A version nobody speaks is refused for what it is, whatever the
 	// nameplate holds.
