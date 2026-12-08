@@ -18,7 +18,8 @@ const (
 	// PAKE alone. Version 2 adds an ML-KEM-768 encapsulation: its offer
 	// carries the sender's encapsulation key and its answer the receiver's
 	// ciphertext. The two do not interoperate, so a transfer goes only to a
-	// receiver of its own version.
+	// receiver of its own version. The relay opens and claims transfers of
+	// version 2 alone; version 1 rows are those opened before it stopped.
 	TransferVersion1 = 1
 	TransferVersion2 = 2
 
@@ -81,11 +82,6 @@ func (t *Transfer) Delivered() bool {
 // Ended reports whether the transfer was closed or ran out.
 func (t *Transfer) Ended(now time.Time) bool {
 	return t.ClosedAt != nil || !now.Before(t.ExpiresAt)
-}
-
-// ValidTransferVersion reports whether version is one the relay carries.
-func ValidTransferVersion(version int) bool {
-	return version == TransferVersion1 || version == TransferVersion2
 }
 
 // ValidTransferCloseReason reports whether a side may close with reason.

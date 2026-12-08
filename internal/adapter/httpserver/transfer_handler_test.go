@@ -24,7 +24,8 @@ import (
 // transferMockRepo mirrors the Postgres transfer semantics in memory: a free
 // nameplate (the smallest, where Postgres draws one at random, so that the
 // tests here can predict it), one claim by a receiver of the transfer's
-// version, legs written once in order.
+// version, legs written once in order. The requests of these tests speak
+// version 2; transfer_versions_test.go is about the others.
 type transferMockRepo struct {
 	mu        sync.Mutex
 	transfers map[string]domain.Transfer
@@ -286,7 +287,9 @@ func decode[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 
 func (s *transferTestServer) create(t *testing.T, transferID string, offer []byte) *httptest.ResponseRecorder {
 	t.Helper()
-	return s.do(t, http.MethodPost, "/api/v1/transfers", "", map[string]string{"transfer_id": transferID, "offer": b64(offer)})
+	return s.do(t, http.MethodPost, "/api/v1/transfers", "", map[string]any{
+		"transfer_id": transferID, "offer": b64(offer), "version": 2, "ek": b64(encapsulationKey),
+	})
 }
 
 func (s *transferTestServer) open(t *testing.T) openedTransfer {
@@ -303,7 +306,7 @@ func (s *transferTestServer) open(t *testing.T) openedTransfer {
 
 func (s *transferTestServer) claim(t *testing.T, nameplate int) claimedTransfer {
 	t.Helper()
-	rec := s.do(t, http.MethodPost, "/api/v1/transfers/claim", "", map[string]int{"nameplate": nameplate})
+	rec := s.do(t, http.MethodPost, "/api/v1/transfers/claim", "", map[string]int{"nameplate": nameplate, "version": 2})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("claim: status = %d, body = %s", rec.Code, rec.Body)
 	}
@@ -317,7 +320,7 @@ func legPath(transferID, leg string) string {
 func (s *transferTestServer) answer(t *testing.T, transferID, token string, share, confirmation []byte) *httptest.ResponseRecorder {
 	t.Helper()
 	return s.do(t, http.MethodPost, legPath(transferID, "answer"), token,
-		map[string]string{"share": b64(share), "confirmation": b64(confirmation)})
+		map[string]string{"share": b64(share), "ct": b64(answerCiphertext), "confirmation": b64(confirmation)})
 }
 
 func (s *transferTestServer) awaitAnswer(t *testing.T, transferID, token string) *httptest.ResponseRecorder {
@@ -444,7 +447,7 @@ func TestTransferCanBeClaimedOnlyOnce(t *testing.T) {
 	sender := s.open(t)
 	s.claim(t, sender.Nameplate)
 
-	rec := s.do(t, http.MethodPost, "/api/v1/transfers/claim", "", map[string]int{"nameplate": sender.Nameplate})
+	rec := s.do(t, http.MethodPost, "/api/v1/transfers/claim", "", map[string]int{"nameplate": sender.Nameplate, "version": 2})
 
 	expectStatus(t, "second claim", rec, http.StatusConflict)
 }
@@ -453,7 +456,7 @@ func TestTransferClaimRejectsUnknownAndInvalidNameplates(t *testing.T) {
 	s := newTransferTestServer(t)
 
 	for nameplate, want := range map[int]int{7: http.StatusNotFound, 0: http.StatusBadRequest, 1000: http.StatusBadRequest} {
-		rec := s.do(t, http.MethodPost, "/api/v1/transfers/claim", "", map[string]int{"nameplate": nameplate})
+		rec := s.do(t, http.MethodPost, "/api/v1/transfers/claim", "", map[string]int{"nameplate": nameplate, "version": 2})
 		expectStatus(t, fmt.Sprintf("nameplate %d", nameplate), rec, want)
 	}
 }
@@ -513,7 +516,7 @@ func TestTransferValuesMustHaveTheirExactSize(t *testing.T) {
 	expectStatus(t, "short share", s.answer(t, id, receiver.ReceiverToken, answerShare[:31], answerTag), http.StatusBadRequest)
 	expectStatus(t, "long confirmation", s.answer(t, id, receiver.ReceiverToken, answerShare, append(answerTag, 0)), http.StatusBadRequest)
 	padded := s.do(t, http.MethodPost, legPath(id, "answer"), receiver.ReceiverToken,
-		map[string]string{"share": b64(answerShare) + "=", "confirmation": b64(answerTag)})
+		map[string]string{"share": b64(answerShare) + "=", "ct": b64(answerCiphertext), "confirmation": b64(answerTag)})
 	expectStatus(t, "padded base64", padded, http.StatusBadRequest)
 
 	expectStatus(t, "answer", s.answer(t, id, receiver.ReceiverToken, answerShare, answerTag), http.StatusNoContent)
@@ -660,7 +663,8 @@ func TestTransferRoutesAreRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	body := fmt.Sprintf(`{"transfer_id":%q,"offer":%q}`, newTransferID(t), b64(filled(domain.TransferShareBytes, 'a')))
+	body := fmt.Sprintf(`{"transfer_id":%q,"offer":%q,"version":2,"ek":%q}`,
+		newTransferID(t), b64(filled(domain.TransferShareBytes, 'a')), b64(encapsulationKey))
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/transfers", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()

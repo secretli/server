@@ -28,7 +28,7 @@ The server cannot read what it stores. Keys are derived and used only by the cli
 | `POST /api/v1/secrets/{id}/retrieval-session` | open the secret for reading |
 | `GET /api/v1/secrets/{id}/blob` | read a byte range within a retrieval session |
 | `DELETE /api/v1/secrets/{id}` | delete, with the owner's deletion token |
-| `POST /api/v1/transfers`, `/claim`; `POST` and `GET` `/{id}/answer`, `/{id}/delivery`; `DELETE /{id}` | the short-code relay: open and claim a transfer of version 1 or 2, write each leg once and wait for it up to 25 s, end it early |
+| `POST /api/v1/transfers`, `/claim`; `POST` and `GET` `/{id}/answer`, `/{id}/delivery`; `DELETE /{id}` | the short-code relay: open and claim a transfer of version 2 (a client of version 1 is told to update), write each leg once and wait for it up to 25 s, end it early |
 | `GET /api/v1/version` | the commit the server was built from |
 | `GET /api/v1/health/live`, `/api/v1/health/ready` | liveness and readiness |
 | `GET /metrics` | Prometheus metrics, optionally behind a bearer token |
