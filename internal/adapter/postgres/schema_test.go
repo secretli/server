@@ -316,52 +316,28 @@ func TestSchema_RefusesInconsistentTransfers(t *testing.T) {
 	now := moment(time.Now())
 
 	// A claimed transfer under a nameplate of its own; answered says whether
-	// the receiver's share and tag are there. The version is named as the
-	// server from before migration 009 names it, or left to its default.
-	insert := func(nameplate int, version *int, ek []byte, answered bool, ct []byte) error {
+	// the receiver's share and tag are there.
+	insert := func(nameplate int, ek []byte, answered bool, ct []byte) error {
 		var share, confirmation []byte
 		if answered {
 			share, confirmation = testAnswerShare, testConfirmation
 		}
 		_, err := pool.Exec(ctx, `
-			INSERT INTO code_transfers (transfer_id, nameplate, sender_token_hash, receiver_token_hash, version,
+			INSERT INTO code_transfers (transfer_id, nameplate, sender_token_hash, receiver_token_hash,
 				offer, offer_ek, answer_share, answer_confirmation, answer_ct, created_at, expires_at)
-			VALUES ($1, $2, 's', 'r', COALESCE($3, 2), $4, $5, $6, $7, $8, $9, $10)`,
-			fmt.Sprintf("transfer-%d", nameplate), nameplate, version, testOffer, ek, share, confirmation, ct, now, now.Add(10*time.Minute))
+			VALUES ($1, $2, 's', 'r', $3, $4, $5, $6, $7, $8, $9)`,
+			fmt.Sprintf("transfer-%d", nameplate), nameplate, testOffer, ek, share, confirmation, ct, now, now.Add(10*time.Minute))
 		return err
 	}
-	two, one, three := 2, 1, 3
 
-	for i, tc := range []struct {
-		name     string
-		version  *int
-		answered bool
-		ct       []byte
-	}{
-		{"an offer", nil, false, nil},
-		{"an answer", nil, true, testCiphertext},
-		{"an offer that names version 2", &two, false, nil},
-		{"an answer that names version 2", &two, true, testCiphertext},
-	} {
-		if err := insert(i+1, tc.version, testEncapsulationKey, tc.answered, tc.ct); err != nil {
-			t.Errorf("%s: %v", tc.name, err)
-		}
+	if err := insert(1, testEncapsulationKey, false, nil); err != nil {
+		t.Errorf("an offer: %v", err)
+	}
+	if err := insert(2, testEncapsulationKey, true, testCiphertext); err != nil {
+		t.Errorf("an answer: %v", err)
 	}
 
-	// Each case breaks one rule and no other.
-	for i, tc := range []struct {
-		name       string
-		version    *int
-		answered   bool
-		ct         []byte
-		constraint string
-	}{
-		{"version 1", &one, false, nil, "code_transfers_version_2"},
-		{"version 3", &three, false, nil, "code_transfers_version_2"},
-		{"an answer without its ciphertext", nil, true, nil, "code_transfers_answer_ct_with_answer"},
-		{"a ciphertext without the answer it belongs to", nil, false, testCiphertext, "code_transfers_answer_ct_with_answer"},
-	} {
-		assertViolates(t, insert(100+i, tc.version, testEncapsulationKey, tc.answered, tc.ct), tc.constraint, tc.name)
-	}
-	assertPgError(t, insert(200, nil, nil, false, nil), "23502", "an offer without its encapsulation key")
+	assertViolates(t, insert(100, testEncapsulationKey, true, nil), "code_transfers_answer_ct_with_answer", "an answer without its ciphertext")
+	assertViolates(t, insert(101, testEncapsulationKey, false, testCiphertext), "code_transfers_answer_ct_with_answer", "a ciphertext without the answer it belongs to")
+	assertPgError(t, insert(102, nil, false, nil), "23502", "an offer without its encapsulation key")
 }

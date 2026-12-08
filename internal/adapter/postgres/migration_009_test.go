@@ -263,8 +263,8 @@ func TestMigration_009LeavesAServerFromBeforeItRunning(t *testing.T) {
 		t.Fatalf("insert a version 1 transfer: %v", err)
 	}
 
-	if err := migrator.Migrate(ctx); err != nil {
-		t.Fatalf("migrate: %v", err)
+	if err := migrator.MigrateTo(ctx, 9); err != nil {
+		t.Fatalf("migrate to 9: %v", err)
 	}
 
 	var versionOne int
