@@ -41,7 +41,6 @@ func (r *SecretRepo) CreateTransfer(ctx context.Context, t *domain.Transfer, max
 		TransferID:      t.TransferID,
 		Nameplate:       nameplate,
 		SenderTokenHash: t.SenderTokenHash,
-		Version:         int16(t.Version), //nolint:gosec // one of the two versions
 		Offer:           t.Offer,
 		OfferEk:         t.OfferEK,
 		CreatedAt:       timestamptz(t.CreatedAt),
@@ -60,28 +59,26 @@ func (r *SecretRepo) CreateTransfer(ctx context.Context, t *domain.Transfer, max
 	return nil
 }
 
-func (r *SecretRepo) ClaimTransfer(ctx context.Context, nameplate, version int, receiverTokenHash string, now time.Time) (*domain.Transfer, error) {
+func (r *SecretRepo) ClaimTransfer(ctx context.Context, nameplate int, receiverTokenHash string, now time.Time) (*domain.Transfer, error) {
 	row, err := r.q.ClaimTransfer(ctx, dbsqlc.ClaimTransferParams{
 		ReceiverTokenHash: text(receiverTokenHash),
 		Nameplate:         int32(nameplate), //nolint:gosec // validated range
-		Version:           int16(version),   //nolint:gosec // one of the two versions
 		NowAt:             timestamptz(now),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, r.whyNotClaimed(ctx, nameplate, version, now)
+		return nil, r.whyNotClaimed(ctx, nameplate, now)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("claim transfer: %w", err)
 	}
-	return transferFromRow(row), nil
+	return transferFromRow(transferRow(row)), nil
 }
 
 // whyNotClaimed tells apart the claims that took nothing: the transfer
-// under the nameplate was claimed before, is of another version, or is not
-// there. It writes nothing, so a transfer of another version stays free for
-// a receiver that speaks it.
-func (r *SecretRepo) whyNotClaimed(ctx context.Context, nameplate, version int, now time.Time) error {
-	active, err := r.q.ActiveTransferOnNameplate(ctx, dbsqlc.ActiveTransferOnNameplateParams{
+// under the nameplate was claimed before, or is not there. It writes
+// nothing.
+func (r *SecretRepo) whyNotClaimed(ctx context.Context, nameplate int, now time.Time) error {
+	claimed, err := r.q.ActiveTransferOnNameplate(ctx, dbsqlc.ActiveTransferOnNameplateParams{
 		Nameplate: int32(nameplate), //nolint:gosec // validated range
 		NowAt:     timestamptz(now),
 	})
@@ -91,14 +88,11 @@ func (r *SecretRepo) whyNotClaimed(ctx context.Context, nameplate, version int, 
 	if err != nil {
 		return fmt.Errorf("check transfer under nameplate: %w", err)
 	}
-	if active.Claimed {
+	if claimed {
 		return domain.ErrConflict
 	}
-	if int(active.Version) != version {
-		return &domain.TransferVersionError{Version: int(active.Version)}
-	}
-	// Free and of this version: it was opened after the claim looked, under
-	// a nameplate that had just come free. To that claim it was not there.
+	// Free: it was opened after the claim looked, under a nameplate that had
+	// just come free. To that claim it was not there.
 	return domain.ErrNotFound
 }
 
@@ -162,13 +156,16 @@ func (r *SecretRepo) DeleteEndedTransfers(ctx context.Context, endedBefore time.
 	return n, nil
 }
 
-func transferFromRow(row dbsqlc.CodeTransfer) *domain.Transfer {
+// transferRow is a transfer as the claim and the read by id return it: the
+// same columns, in the same order, for both.
+type transferRow = dbsqlc.GetTransferRow
+
+func transferFromRow(row transferRow) *domain.Transfer {
 	return &domain.Transfer{
 		TransferID:         row.TransferID,
 		Nameplate:          int(row.Nameplate),
 		SenderTokenHash:    row.SenderTokenHash,
 		ReceiverTokenHash:  row.ReceiverTokenHash.String,
-		Version:            int(row.Version),
 		Offer:              row.Offer,
 		OfferEK:            row.OfferEk,
 		AnswerShare:        row.AnswerShare,

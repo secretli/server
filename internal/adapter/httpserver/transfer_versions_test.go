@@ -2,25 +2,20 @@ package httpserver
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/secretli/server/internal/domain"
 	"github.com/secretli/server/internal/platform/config"
-	tokencrypto "github.com/secretli/server/internal/platform/crypto"
 )
 
 // Version 2 of the hand-over through the relay, and what becomes of a
 // request that speaks version 1: the relay opens and claims no transfer of
-// that version any more. A version 1 transfer it opened before can still
-// run to its end; the tests put one into the repository as it would be left.
+// that version.
 
 var (
 	offerShare       = filled(domain.TransferShareBytes, 'a')
@@ -35,31 +30,6 @@ type claimedV2 struct {
 	Offer         string `json:"offer"`
 	Version       int    `json:"version"`
 	EK            string `json:"ek"`
-}
-
-// leftoverV1 is a version 1 transfer as the relay opened it before it stopped
-// doing so, claimed or not, and the tokens of its two sides.
-func (s *transferTestServer) leftoverV1(t *testing.T, claimed bool) (opened openedTransfer, receiverToken string) {
-	t.Helper()
-	opened = openedTransfer{TransferID: newTransferID(t), SenderToken: newTransferID(t)}
-	now := time.Now()
-	transfer := &domain.Transfer{
-		TransferID:      opened.TransferID,
-		SenderTokenHash: tokencrypto.TokenHash(opened.SenderToken),
-		Version:         domain.TransferVersion1,
-		Offer:           offerShare,
-		CreatedAt:       now,
-		ExpiresAt:       now.Add(transferTTL),
-	}
-	if claimed {
-		receiverToken = newTransferID(t)
-		transfer.ReceiverTokenHash = tokencrypto.TokenHash(receiverToken)
-	}
-	if err := s.repo.CreateTransfer(context.Background(), transfer, maxTransferNameplate, now); err != nil {
-		t.Fatal(err)
-	}
-	opened.Nameplate = transfer.Nameplate
-	return opened, receiverToken
 }
 
 // refusal is the body of a refused request.
@@ -111,12 +81,6 @@ func (s *transferTestServer) answerV2(t *testing.T, transferID, token string, sh
 	t.Helper()
 	return s.do(t, http.MethodPost, legPath(transferID, "answer"), token,
 		map[string]string{"share": b64(share), "ct": b64(ciphertext), "confirmation": b64(confirmation)})
-}
-
-// keys are the names in a JSON object, sorted.
-func keys(t *testing.T, rec *httptest.ResponseRecorder) []string {
-	t.Helper()
-	return slices.Sorted(maps.Keys(decode[map[string]any](t, rec)))
 }
 
 // expectRefusedFor checks a request refused over its version: a 400
@@ -233,19 +197,6 @@ func TestTransferClaimByAnOlderReceiverIsRefusedAndNotSpent(t *testing.T) {
 	}
 }
 
-// A version 1 transfer from before the relay stopped opening them: a
-// receiver learns that the sender is behind, and the transfer is not spent.
-func TestTransferClaimOfAnOlderSendersTransferIsRefusedAndNotSpent(t *testing.T) {
-	s := newTransferTestServer(t)
-	sender, _ := s.leftoverV1(t, false)
-
-	refused := s.claimAs(t, sender.Nameplate, 2)
-	expectRefusedFor(t, "claim as version 2", refused, "peer_too_old", "the other device runs an outdated secretli")
-	if stored := s.repo.transfers[sender.TransferID]; stored.Claimed() {
-		t.Fatal("the refused claim took the transfer")
-	}
-}
-
 func TestTransferClaimChecksTheVersionItNames(t *testing.T) {
 	s := newTransferTestServer(t)
 	sender := s.openV2(t)
@@ -284,20 +235,6 @@ func TestTransferAnswerCarriesACiphertextExactlyInVersion2(t *testing.T) {
 	expectStatus(t, "the same answer again", s.answerV2(t, id, token, answerShare, answerCiphertext, answerTag), http.StatusNoContent)
 	other := filled(domain.TransferCiphertextBytes, 'x')
 	expectStatus(t, "another ciphertext", s.answerV2(t, id, token, answerShare, other, answerTag), http.StatusConflict)
-
-	// A version 1 transfer, claimed before the relay stopped opening them,
-	// runs to its end: it has no place for a ciphertext, and its answer is
-	// handed on as it always was.
-	old, oldReceiver := s.leftoverV1(t, true)
-	withCiphertext := s.answerV2(t, old.TransferID, oldReceiver, answerShare, answerCiphertext, answerTag)
-	expectStatus(t, "a ciphertext in version 1", withCiphertext, http.StatusBadRequest)
-	oldAnswer := s.do(t, http.MethodPost, legPath(old.TransferID, "answer"), oldReceiver,
-		map[string]string{"share": b64(answerShare), "confirmation": b64(answerTag)})
-	expectStatus(t, "answer in version 1", oldAnswer, http.StatusNoContent)
-	answered := s.awaitAnswer(t, old.TransferID, old.SenderToken)
-	if got, want := keys(t, answered), []string{"confirmation", "share"}; !slices.Equal(got, want) {
-		t.Errorf("the version 1 answer came as %v, want %v", got, want)
-	}
 }
 
 // The whole application reads requests with its own JSON rules, which the

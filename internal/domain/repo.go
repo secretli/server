@@ -97,16 +97,13 @@ type TransferRepo interface {
 	// transfers that ran out. It returns ErrConflict when no nameplate is free and
 	// ErrDuplicate when the transfer id is taken.
 	CreateTransfer(ctx context.Context, t *Transfer, maxNameplate int, now time.Time) error
-	// ClaimTransfer hands the active, unclaimed transfer under nameplate to a
-	// receiver that speaks version. It returns ErrConflict if that transfer
-	// was already claimed, ErrNotFound if there is none, and a
-	// *TransferVersionError if it is of another version: the transfer then
-	// stays unclaimed, for a receiver of its own version.
-	ClaimTransfer(ctx context.Context, nameplate, version int, receiverTokenHash string, now time.Time) (*Transfer, error)
+	// ClaimTransfer hands the active, unclaimed transfer under nameplate to
+	// its receiver. It returns ErrConflict if that transfer was already
+	// claimed and ErrNotFound if there is none.
+	ClaimTransfer(ctx context.Context, nameplate int, receiverTokenHash string, now time.Time) (*Transfer, error)
 	GetTransfer(ctx context.Context, transferID string) (*Transfer, error)
 	// AnswerTransfer stores the receiver's answer if the transfer is active,
-	// claimed and not answered yet, and reports whether it did. ciphertext
-	// is nil for a version 1 transfer.
+	// claimed and not answered yet, and reports whether it did.
 	AnswerTransfer(ctx context.Context, transferID string, share, ciphertext, confirmation []byte, now time.Time) (bool, error)
 	// DeliverTransfer stores the sealed link and closes the transfer as done
 	// if it is active and answered, and reports whether it did.

@@ -31,41 +31,43 @@ INSERT INTO code_transfers (
     transfer_id,
     nameplate,
     sender_token_hash,
-    version,
     offer,
     offer_ek,
     created_at,
     expires_at
 )
 VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
+    $1, $2, $3, $4, $5, $6, $7
 );
 
 -- name: ClaimTransfer :one
--- Hands the transfer under a nameplate to a receiver of its version. One of
--- another version is left alone: its claim stays free for a receiver that
--- speaks it.
+-- Hands the transfer under a nameplate to its receiver. The columns are
+-- named, not *, so that the version column, which migration 010 drops, is
+-- not among them (sqlc would write a * out with every column there is).
 UPDATE code_transfers
 SET receiver_token_hash = sqlc.arg(receiver_token_hash)
 WHERE nameplate = sqlc.arg(nameplate)
-  AND version = sqlc.arg(version)
   AND receiver_token_hash IS NULL
   AND closed_at IS NULL
   AND expires_at > sqlc.arg(now_at)
-RETURNING *;
+RETURNING transfer_id, nameplate, sender_token_hash, receiver_token_hash, offer, offer_ek,
+       answer_share, answer_ct, answer_confirmation, delivery, close_reason,
+       created_at, expires_at, closed_at;
 
 -- name: ActiveTransferOnNameplate :one
 -- What a claim that took nothing ran into, if anything: at most one
 -- transfer is active under a nameplate.
-SELECT (receiver_token_hash IS NOT NULL)::BOOLEAN AS claimed,
-       version
+SELECT (receiver_token_hash IS NOT NULL)::BOOLEAN AS claimed
 FROM code_transfers
 WHERE nameplate = sqlc.arg(nameplate)
   AND closed_at IS NULL
   AND expires_at > sqlc.arg(now_at);
 
 -- name: GetTransfer :one
-SELECT *
+-- Named columns, as in ClaimTransfer.
+SELECT transfer_id, nameplate, sender_token_hash, receiver_token_hash, offer, offer_ek,
+       answer_share, answer_ct, answer_confirmation, delivery, close_reason,
+       created_at, expires_at, closed_at
 FROM code_transfers
 WHERE transfer_id = $1;
 
