@@ -42,8 +42,8 @@ VALUES (
 
 -- name: ClaimTransfer :one
 -- Hands the transfer under a nameplate to its receiver. The columns are
--- named, not *, so that the version column, which migration 010 drops, is
--- not among them (sqlc would write a * out with every column there is).
+-- named, not *: sqlc writes a * out with every column there is, and a
+-- server still running while a migration drops one would then fail.
 UPDATE code_transfers
 SET receiver_token_hash = sqlc.arg(receiver_token_hash)
 WHERE nameplate = sqlc.arg(nameplate)

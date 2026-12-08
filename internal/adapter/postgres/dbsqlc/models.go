@@ -21,7 +21,6 @@ type CodeTransfer struct {
 	CreatedAt          pgtype.Timestamptz
 	ExpiresAt          pgtype.Timestamptz
 	ClosedAt           pgtype.Timestamptz
-	Version            int16
 	OfferEk            []byte
 	AnswerCt           []byte
 }
