@@ -45,13 +45,15 @@
       "groupName": "SeaweedFS"
     },
     {
+      "description": "Postgres runs the major version production runs (pscheid92/k8s, apps/secretli/cnpg-cluster.yaml), so a new major waits for approval on the dependency dashboard and moves together with production",
       "matchPackageNames": [
         "postgres"
       ],
       "matchUpdateTypes": [
         "major"
       ],
-      "groupName": "Postgres"
+      "groupName": "Postgres",
+      "dependencyDashboardApproval": true
     }
   ]
 }
