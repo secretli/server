@@ -135,7 +135,7 @@ func (r *SecretRepo) RecordUploadPart(ctx context.Context, part *domain.UploadPa
 		}
 		return existingPart, nil
 	}
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("query upload part: %w", err)
 	}
 

@@ -22,9 +22,9 @@ import (
 
 const (
 	// Header names, not credentials.
-	HeaderMetadataToken = "X-Metadata-Token" //nolint:gosec
-	HeaderBlobToken     = "X-Blob-Token"     //nolint:gosec
-	HeaderDeletionToken = "X-Deletion-Token" //nolint:gosec
+	HeaderMetadataToken = "X-Metadata-Token" //nolint:gosec // a header name, not a credential
+	HeaderBlobToken     = "X-Blob-Token"     //nolint:gosec // a header name, not a credential
+	HeaderDeletionToken = "X-Deletion-Token" //nolint:gosec // a header name, not a credential
 
 	retrievalSessionTTL = 15 * time.Minute
 	// objectCheckTimeout bounds the storage check before a one-time secret
