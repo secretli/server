@@ -65,7 +65,7 @@ func TestApp_SpoofedForwardedForDoesNotBypassRateLimit(t *testing.T) {
 
 	// The upload-session create route allows 10 requests per minute per client.
 	var statuses []int
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/secrets/uploads", bytes.NewReader(createSessionBody(t, fmt.Sprintf("spoof-%d", i))))
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		req.RemoteAddr = "203.0.113.7:4321"
@@ -90,7 +90,7 @@ func TestApp_SpoofedForwardedForDoesNotBypassRateLimit(t *testing.T) {
 
 func TestApp_RateLimitMultiplierRaisesTheLimits(t *testing.T) {
 	createSessions := func(app *App, client string, n int) (created, limited int) {
-		for i := 0; i < n; i++ {
+		for i := range n {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/secrets/uploads", bytes.NewReader(createSessionBody(t, fmt.Sprintf("%s-%d", client, i))))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			req.RemoteAddr = client + ":4321"
@@ -131,7 +131,7 @@ func TestApp_TrustedProxyKeysRateLimitOnForwardedClient(t *testing.T) {
 		return rec.Code
 	}
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if code := send(fmt.Sprintf("client-a-%d", i), "198.51.100.1"); code != http.StatusCreated {
 			t.Fatalf("client A request %d: status = %d, want %d", i, code, http.StatusCreated)
 		}
@@ -150,7 +150,7 @@ func TestApp_SessionOperationsDoNotSpendTheCreateBudget(t *testing.T) {
 
 	// Ten sessions exhaust the create budget.
 	sessions := make([]struct{ id, token string }, 0, 10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/secrets/uploads", bytes.NewReader(createSessionBody(t, fmt.Sprintf("budget-%d", i))))
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
@@ -214,7 +214,7 @@ func TestApp_UntrustedPeerBehindConfiguredProxiesCannotSpoofItsWayPastTheLimit(t
 	app := newTestApp(t, config.Config{MaxFileSize: 1 << 20, TrustedProxies: "10.42.0.0/16"})
 
 	var statuses []int
-	for i := 0; i < 11; i++ {
+	for i := range 11 {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/secrets/uploads", bytes.NewReader(createSessionBody(t, fmt.Sprintf("untrusted-%d", i))))
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		req.RemoteAddr = "203.0.113.7:4321"
@@ -246,7 +246,7 @@ func TestApp_RateLimitedResponsesKeepTheirHeaders(t *testing.T) {
 		return rec
 	}
 
-	for i := 0; i < 11; i++ {
+	for i := range 11 {
 		rec := send(i)
 		want := http.StatusCreated
 		if i == 10 {

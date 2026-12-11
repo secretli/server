@@ -89,14 +89,12 @@ func startSeaweedFS() {
 	ctx := context.Background()
 
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			// The version docker/docker-compose.yml runs.
-			Image:        "chrislusf/seaweedfs:4.55",
-			ExposedPorts: []string{"8333/tcp"},
-			Cmd:          []string{"server", "-s3", "-dir=/data"},
-			WaitingFor: wait.ForListeningPort("8333/tcp").
-				WithStartupTimeout(30 * time.Second),
-		},
+		// The version docker/docker-compose.yml runs.
+		Image:        "chrislusf/seaweedfs:4.55",
+		ExposedPorts: []string{"8333/tcp"},
+		Cmd:          []string{"server", "-s3", "-dir=/data"},
+		WaitingFor: wait.ForListeningPort("8333/tcp").
+			WithStartupTimeout(30 * time.Second),
 		Started: true,
 	})
 	if err != nil {

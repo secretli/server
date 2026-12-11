@@ -57,7 +57,7 @@ func parseOrigins(origins string) []string {
 	}
 
 	var result []string
-	for _, o := range strings.Split(origins, ",") {
+	for o := range strings.SplitSeq(origins, ",") {
 		o = strings.TrimSpace(o)
 		if o != "" {
 			result = append(result, o)
@@ -212,7 +212,7 @@ func newIPExtractor(trustedProxies string) (echo.IPExtractor, error) {
 
 func parseTrustedProxies(value string) ([]*net.IPNet, error) {
 	var ranges []*net.IPNet
-	for _, entry := range strings.Split(value, ",") {
+	for entry := range strings.SplitSeq(value, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
