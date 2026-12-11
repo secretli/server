@@ -92,6 +92,8 @@ aws s3api put-bucket-lifecycle-configuration --bucket "$S3_BUCKET" --endpoint-ur
 aws s3api get-bucket-lifecycle-configuration --bucket "$S3_BUCKET" --endpoint-url "$S3_ENDPOINT"
 ```
 
+After a database restore to an earlier point, the ledger and the bucket disagree until they are reconciled by hand: [`deploy/RESTORE.md`](deploy/RESTORE.md).
+
 `TestStorageLifecycleOutlastsEverySecret` keeps the rules in step with the server: it fails when a longer lifetime or upload session would let them take an object the server still needs.
 
 ### Metrics
