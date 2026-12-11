@@ -220,12 +220,10 @@ func (s *Client) AbortMultipartUploads(ctx context.Context, key string) error {
 }
 
 func errorCode(err error) string {
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		return apiErr.ErrorCode()
 	}
-	var noSuchUpload *types.NoSuchUpload
-	if errors.As(err, &noSuchUpload) {
+	if _, ok := errors.AsType[*types.NoSuchUpload](err); ok {
 		return "NoSuchUpload"
 	}
 	return ""

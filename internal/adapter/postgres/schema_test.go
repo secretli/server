@@ -35,19 +35,17 @@ type secretColumns struct {
 	opened                         bool
 }
 
-func ptr[T any](v T) *T { return &v }
-
 // liveColumns is a consistent live secret; each case below breaks one rule.
 func liveColumns(storageKey string, now time.Time) secretColumns {
 	return secretColumns{
 		state:      "live",
-		storageKey: ptr(storageKey),
-		metaHash:   ptr("m"),
-		blobHash:   ptr("b"),
-		deleteHash: ptr("d"),
-		meta:       ptr("meta"),
-		blobSize:   ptr(int64(1)),
-		createdAt:  ptr(now),
+		storageKey: new(storageKey),
+		metaHash:   new("m"),
+		blobHash:   new("b"),
+		deleteHash: new("d"),
+		meta:       new("meta"),
+		blobSize:   new(int64(1)),
+		createdAt:  new(now),
 	}
 }
 
@@ -261,7 +259,7 @@ func TestSchema_RefusesInconsistentUploads(t *testing.T) {
 
 	// Only an upload under way keeps the lifetime its secret will get.
 	insert := func(sessionID string, publicID *string, state string, finishedAt *time.Time) error {
-		lifetime := ptr("1 hour")
+		lifetime := new("1 hour")
 		if finishedAt != nil {
 			lifetime = nil
 		}
@@ -270,7 +268,7 @@ func TestSchema_RefusesInconsistentUploads(t *testing.T) {
 			VALUES ($1, $2, 'u', $3, $4, $5, $6::interval)`, sessionID, publicID, state, now.Add(time.Hour), finishedAt, lifetime)
 		return err
 	}
-	if err := insert("valid", ptr("up"), "uploading", nil); err != nil {
+	if err := insert("valid", new("up"), "uploading", nil); err != nil {
 		t.Fatalf("insert a consistent upload: %v", err)
 	}
 
@@ -282,11 +280,11 @@ func TestSchema_RefusesInconsistentUploads(t *testing.T) {
 		code       string
 	}{
 		{"uploading upload without its secret", nil, "uploading", nil, checkViolation},
-		{"uploading upload with finished_at", ptr("up"), "uploading", ptr(now), checkViolation},
-		{"completed upload without finished_at", ptr("up"), "completed", nil, checkViolation},
+		{"uploading upload with finished_at", new("up"), "uploading", new(now), checkViolation},
+		{"completed upload without finished_at", new("up"), "completed", nil, checkViolation},
 		{"abandoned upload without finished_at", nil, "abandoned", nil, checkViolation},
-		{"unknown state", ptr("up"), "pending", nil, checkViolation},
-		{"upload of an unknown secret", ptr("unknown"), "uploading", nil, foreignKeyViolation},
+		{"unknown state", new("up"), "pending", nil, checkViolation},
+		{"upload of an unknown secret", new("unknown"), "uploading", nil, foreignKeyViolation},
 	} {
 		assertPgError(t, insert("broken", tc.publicID, tc.state, tc.finishedAt), tc.code, tc.name)
 	}
@@ -296,7 +294,7 @@ func TestSchema_RefusesInconsistentUploads(t *testing.T) {
 		lifetime    *string
 	}{
 		{"uploading upload without its lifetime", "uploading", nil, nil},
-		{"completed upload that keeps its lifetime", "completed", ptr(now), ptr("1 hour")},
+		{"completed upload that keeps its lifetime", "completed", new(now), new("1 hour")},
 	} {
 		_, err := pool.Exec(ctx, `
 			INSERT INTO uploads (session_id, public_id, upload_token_hash, state, expires_at, finished_at, lifetime)
@@ -305,7 +303,7 @@ func TestSchema_RefusesInconsistentUploads(t *testing.T) {
 	}
 
 	// A finished upload may outlive its secret.
-	if err := insert("abandoned", nil, "abandoned", ptr(now)); err != nil {
+	if err := insert("abandoned", nil, "abandoned", new(now)); err != nil {
 		t.Errorf("an abandoned upload without its secret: %v", err)
 	}
 }

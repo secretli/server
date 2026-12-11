@@ -186,12 +186,12 @@ func TestMigration_004KeepsOnlySecretsThatCanStillBeRead(t *testing.T) {
 	startedAt := time.Date(2026, 10, 9, 12, 0, 7, 123456000, time.UTC)
 	createdAt := time.Date(2026, 10, 9, 12, 3, 41, 654321000, time.UTC)
 	expiresAt := startedAt.Add(time.Hour)
-	opened, deleted := ptr("opened"), ptr("deleted")
+	opened, deleted := new("opened"), new("deleted")
 	secrets := []v3Secret{
-		{id: "uploading", state: "uploading", storageKey: ptr("blobs/uploading"), blobSize: 1},
-		{id: "live", state: "live", storageKey: ptr("blobs/live"), blobSize: 2, createdAt: &createdAt},
-		{id: "live-opened", state: "live", storageKey: ptr("blobs/live-opened"), blobSize: 3, createdAt: &createdAt, opened: true},
-		{id: "draining", state: "ended", storageKey: ptr("blobs/draining"), blobSize: 4, burnAfterRead: true, createdAt: &createdAt, outcome: opened},
+		{id: "uploading", state: "uploading", storageKey: new("blobs/uploading"), blobSize: 1},
+		{id: "live", state: "live", storageKey: new("blobs/live"), blobSize: 2, createdAt: &createdAt},
+		{id: "live-opened", state: "live", storageKey: new("blobs/live-opened"), blobSize: 3, createdAt: &createdAt, opened: true},
+		{id: "draining", state: "ended", storageKey: new("blobs/draining"), blobSize: 4, burnAfterRead: true, createdAt: &createdAt, outcome: opened},
 		{id: "drained", state: "ended", blobSize: 5, burnAfterRead: true, createdAt: &createdAt, outcome: opened},
 		{id: "deleted", state: "ended", blobSize: 6, burnAfterRead: true, createdAt: &createdAt, outcome: deleted},
 		{id: "opened-deleted", state: "ended", blobSize: 7, createdAt: &createdAt, opened: true, outcome: deleted},
@@ -202,7 +202,7 @@ func TestMigration_004KeepsOnlySecretsThatCanStillBeRead(t *testing.T) {
 			key, map[bool]string{true: "writing", false: "stored"}[s.state == "uploading"], startedAt, s.storageKey == nil)
 		var meta, blobHash, deletionHash *string
 		if s.state != "ended" {
-			meta, blobHash, deletionHash = ptr("v2$meta"), ptr("b"), ptr("d")
+			meta, blobHash, deletionHash = new("v2$meta"), new("b"), new("d")
 		}
 		exec(`INSERT INTO secrets (public_id, state, storage_key, metadata_token_hash, blob_token_hash, deletion_token_hash,
 				encrypted_meta, blob_size, burn_after_read, expires_at, created_at, opened, outcome)
@@ -376,7 +376,7 @@ func TestMigration_005ReservesEveryIDInUse(t *testing.T) {
 		var hash, meta *string
 		var created *time.Time
 		if s.state != "closing" {
-			hash, meta = ptr("h"), ptr("v2$meta")
+			hash, meta = new("h"), new("v2$meta")
 		}
 		if s.state == "live" {
 			created = &createdAt

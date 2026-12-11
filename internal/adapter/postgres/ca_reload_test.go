@@ -207,20 +207,18 @@ func TestPoolFollowsARotatedDatabaseCA(t *testing.T) {
 	// Postgres reads its key only when the database user owns it.
 	install := "mkdir -p /etc/pgtls && install -o postgres -g postgres -m 600 /pgtls-in/server.key /etc/pgtls/server.key && install -o postgres -g postgres -m 644 /pgtls-in/server.crt /etc/pgtls/server.crt"
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "postgres:18-alpine",
-			ExposedPorts: []string{"5432/tcp"},
-			Env:          map[string]string{"POSTGRES_USER": "test", "POSTGRES_PASSWORD": "test", "POSTGRES_DB": "secretli_test"},
-			Files: []testcontainers.ContainerFile{
-				{HostFilePath: filepath.Join(dir, "server.crt"), ContainerFilePath: "/pgtls-in/server.crt", FileMode: 0o644},
-				{HostFilePath: filepath.Join(dir, "server.key"), ContainerFilePath: "/pgtls-in/server.key", FileMode: 0o644},
-			},
-			Entrypoint: []string{"sh", "-c", install + " && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/etc/pgtls/server.crt -c ssl_key_file=/etc/pgtls/server.key"},
-			WaitingFor: wait.ForAll(
-				wait.ForLog("database system is ready to accept connections").WithOccurrence(2),
-				wait.ForListeningPort("5432/tcp"),
-			).WithDeadline(60 * time.Second),
+		Image:        "postgres:18-alpine",
+		ExposedPorts: []string{"5432/tcp"},
+		Env:          map[string]string{"POSTGRES_USER": "test", "POSTGRES_PASSWORD": "test", "POSTGRES_DB": "secretli_test"},
+		Files: []testcontainers.ContainerFile{
+			{HostFilePath: filepath.Join(dir, "server.crt"), ContainerFilePath: "/pgtls-in/server.crt", FileMode: 0o644},
+			{HostFilePath: filepath.Join(dir, "server.key"), ContainerFilePath: "/pgtls-in/server.key", FileMode: 0o644},
 		},
+		Entrypoint: []string{"sh", "-c", install + " && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/etc/pgtls/server.crt -c ssl_key_file=/etc/pgtls/server.key"},
+		WaitingFor: wait.ForAll(
+			wait.ForLog("database system is ready to accept connections").WithOccurrence(2),
+			wait.ForListeningPort("5432/tcp"),
+		).WithDeadline(60 * time.Second),
 		Started: true,
 	})
 	if err != nil {

@@ -381,7 +381,7 @@ func TestSecurityHeadersKeepEverythingFirstParty(t *testing.T) {
 	if csp == "" {
 		t.Fatal("Content-Security-Policy header missing")
 	}
-	for _, directive := range strings.Split(csp, ";") {
+	for directive := range strings.SplitSeq(csp, ";") {
 		fields := strings.Fields(directive)
 		if len(fields) == 0 {
 			continue
@@ -472,7 +472,7 @@ func TestCORSMiddlewareAllowsRangeAPIHeaders(t *testing.T) {
 
 func headerListContains(list, header string) bool {
 	header = strings.ToLower(header)
-	for _, item := range strings.Split(list, ",") {
+	for item := range strings.SplitSeq(list, ",") {
 		if strings.ToLower(strings.TrimSpace(item)) == header {
 			return true
 		}
@@ -509,7 +509,7 @@ func TestRequestLoggerKeepsErrorLevelForServerFaults(t *testing.T) {
 		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
 	}
 
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
 		var entry map[string]any
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			t.Fatalf("decode log line %q: %v", line, err)
