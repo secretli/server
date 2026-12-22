@@ -160,13 +160,13 @@ func TestLoadUploadBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
-	if cfg.UploadBudgetBytesPerHour != 4*1024*1024*1024 {
-		t.Errorf("UploadBudgetBytesPerHour = %d, want 4 GiB", cfg.UploadBudgetBytesPerHour)
+	if cfg.UploadBudgetBytes != 4*1024*1024*1024 || cfg.UploadBudgetRefillBytesPerHour != 1024*1024*1024 {
+		t.Errorf("upload budget = %d, refilled at %d an hour; want 4 GiB and 1 GiB", cfg.UploadBudgetBytes, cfg.UploadBudgetRefillBytesPerHour)
 	}
 
-	t.Setenv("UPLOAD_BUDGET_BYTES_PER_HOUR", "0")
-	if cfg, err := Load(); err != nil || cfg.UploadBudgetBytesPerHour != 0 {
-		t.Errorf("a budget of 0 (off): %d, %v", cfg.UploadBudgetBytesPerHour, err)
+	t.Setenv("UPLOAD_BUDGET_BYTES", "0")
+	if cfg, err := Load(); err != nil || cfg.UploadBudgetBytes != 0 {
+		t.Errorf("a budget of 0 (off): %d, %v", cfg.UploadBudgetBytes, err)
 	}
 }
 
@@ -175,10 +175,22 @@ func TestLoadRejectsAnUploadBudgetBelowTheLargestUpload(t *testing.T) {
 		t.Run(value, func(t *testing.T) {
 			setRequiredEnv(t)
 			t.Setenv("MAX_FILE_SIZE", "1073741824")
-			t.Setenv("UPLOAD_BUDGET_BYTES_PER_HOUR", value)
+			t.Setenv("UPLOAD_BUDGET_BYTES", value)
 			if _, err := Load(); err == nil {
-				t.Errorf("Load() accepted UPLOAD_BUDGET_BYTES_PER_HOUR=%s", value)
+				t.Errorf("Load() accepted UPLOAD_BUDGET_BYTES=%s", value)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsAnUploadBudgetThatNeverRefills(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("UPLOAD_BUDGET_REFILL_BYTES_PER_HOUR", "0")
+	if _, err := Load(); err == nil {
+		t.Error("Load() accepted a budget that never refills")
+	}
+	t.Setenv("UPLOAD_BUDGET_BYTES", "0")
+	if _, err := Load(); err != nil {
+		t.Errorf("Load() with the budget off: %v", err)
 	}
 }

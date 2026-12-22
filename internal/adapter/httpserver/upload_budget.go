@@ -15,12 +15,15 @@ const uploadBudgetSweepEvery = 10 * time.Minute
 // start of its upload, before anything arrives, so without it a few addresses
 // could reserve the whole cap with uploads that never send a byte.
 //
-// Each address has a bucket that holds perHour bytes and refills at perHour
-// an hour. Starting an upload takes its declared size; a start that fails
+// Each address has a bucket that holds size bytes and refills at perHour an
+// hour. The first is what a visitor may share at once, the second what an
+// address may keep up: over the week a secret can live, it bounds how much of
+// the cap one address can hold. Starting an upload takes its declared size; a start that fails
 // gives it back. Like the rate limits, it lives in memory only and per server
 // instance, and an address whose bucket is full again is forgotten: nothing
 // about it is kept that the next request wouldn't rebuild.
 type uploadBudget struct {
+	size    int64
 	perHour int64
 	now     func() time.Time
 
@@ -35,13 +38,14 @@ type budgetBucket struct {
 	last time.Time
 }
 
-// newUploadBudget returns a budget of perHour bytes an hour per address, or
-// nil, which allows everything, when perHour is 0 or less.
-func newUploadBudget(perHour int64) *uploadBudget {
-	if perHour <= 0 {
+// newUploadBudget returns a budget of size bytes per address that refills at
+// perHour bytes an hour, or nil, which allows everything, when size is 0 or
+// less.
+func newUploadBudget(size, perHour int64) *uploadBudget {
+	if size <= 0 {
 		return nil
 	}
-	return &uploadBudget{perHour: perHour, now: time.Now, buckets: map[string]*budgetBucket{}}
+	return &uploadBudget{size: size, perHour: perHour, now: time.Now, buckets: map[string]*budgetBucket{}}
 }
 
 // reserve takes n bytes from the address's budget. When it allows them, it
@@ -51,7 +55,7 @@ func (b *uploadBudget) reserve(address string, n int64) (release func(), wait ti
 	if b == nil {
 		return func() {}, 0, true
 	}
-	if n > b.perHour {
+	if n > b.size {
 		// More than the bucket ever holds: no wait would help.
 		return nil, time.Hour, false
 	}
@@ -61,7 +65,7 @@ func (b *uploadBudget) reserve(address string, n int64) (release func(), wait ti
 	b.sweep(now)
 	bucket, found := b.buckets[address]
 	if !found {
-		bucket = &budgetBucket{left: float64(b.perHour), last: now}
+		bucket = &budgetBucket{left: float64(b.size), last: now}
 		b.buckets[address] = bucket
 	}
 	b.refill(bucket, now)
@@ -73,14 +77,14 @@ func (b *uploadBudget) reserve(address string, n int64) (release func(), wait ti
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.refill(bucket, b.now())
-		bucket.left = min(float64(b.perHour), bucket.left+float64(n))
+		bucket.left = min(float64(b.size), bucket.left+float64(n))
 	}, 0, true
 }
 
 // refill adds what came back since the bucket was last looked at.
 func (b *uploadBudget) refill(bucket *budgetBucket, now time.Time) {
 	if elapsed := now.Sub(bucket.last); elapsed > 0 {
-		bucket.left = min(float64(b.perHour), bucket.left+float64(b.perHour)*elapsed.Hours())
+		bucket.left = min(float64(b.size), bucket.left+float64(b.perHour)*elapsed.Hours())
 		bucket.last = now
 	}
 }
@@ -97,7 +101,7 @@ func (b *uploadBudget) sweep(now time.Time) {
 	}
 	for address, bucket := range b.buckets {
 		b.refill(bucket, now)
-		if bucket.left >= float64(b.perHour) {
+		if bucket.left >= float64(b.size) {
 			delete(b.buckets, address)
 		}
 	}

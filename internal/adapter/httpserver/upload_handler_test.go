@@ -1321,7 +1321,7 @@ func TestUploadSession_CreateRefusesPastTheAddressBudget(t *testing.T) {
 	repo := newUploadMockRepo()
 	store := newUploadMockStore()
 	h := NewUploadHandler(repo, store, 100*1024*1024, testMetrics())
-	h.budget = newUploadBudget(15 * 1024 * 1024) // one 10 MiB upload, not two
+	h.budget = newUploadBudget(15*1024*1024, 15*1024*1024) // one 10 MiB upload, not two
 
 	if rec := callCreate(t, h, createUploadBody("budget-first")); rec.Code != http.StatusCreated {
 		t.Fatalf("first create: status = %d, want %d. body: %s", rec.Code, http.StatusCreated, rec.Body.String())
@@ -1345,7 +1345,7 @@ func TestUploadSession_CreateGivesTheBudgetBackWhenItFails(t *testing.T) {
 	repo := newUploadMockRepo()
 	store := newUploadMockStore()
 	h := NewUploadHandler(repo, store, 100*1024*1024, testMetrics())
-	h.budget = newUploadBudget(15 * 1024 * 1024)
+	h.budget = newUploadBudget(15*1024*1024, 15*1024*1024)
 
 	repo.startErr = domain.ErrStorageFull
 	if rec := callCreate(t, h, createUploadBody("budget-full")); rec.Code != http.StatusServiceUnavailable {

@@ -8,8 +8,13 @@ import (
 const gib = 1024 * 1024 * 1024
 
 // budgetAt is a budget whose clock the test moves.
-func budgetAt(perHour int64, now *time.Time) *uploadBudget {
-	b := newUploadBudget(perHour)
+func budgetAt(size int64, now *time.Time) *uploadBudget {
+	return slowBudgetAt(size, size, now)
+}
+
+// slowBudgetAt is one that refills at a rate of its own.
+func slowBudgetAt(size, perHour int64, now *time.Time) *uploadBudget {
+	b := newUploadBudget(size, perHour)
 	b.now = func() time.Time { return *now }
 	return b
 }
@@ -49,6 +54,29 @@ func TestUploadBudgetRefillsOverTime(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	if _, _, ok := b.reserve("198.51.100.7", gib); !ok {
 		t.Error("1 GiB refused after 16 minutes")
+	}
+}
+
+// What an address may keep up is less than what it may share at once, so
+// that one address cannot fill the storage cap within the week a secret can
+// live: 4 GiB, then 1 GiB an hour, is under 175 GiB a week.
+func TestUploadBudgetRefillsSlowerThanItEmpties(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	b := slowBudgetAt(4*gib, gib, &now)
+	uploads := 0
+	for end := now.Add(7 * 24 * time.Hour); now.Before(end); now = now.Add(time.Minute) {
+		for {
+			if _, _, ok := b.reserve("198.51.100.7", gib); !ok {
+				break
+			}
+			uploads++
+		}
+	}
+	if uploads < 165 || uploads > 175 {
+		t.Errorf("one address uploaded %d GiB in a week, want about 171", uploads)
+	}
+	if _, wait, ok := b.reserve("198.51.100.7", 4*gib); ok || wait > 4*time.Hour {
+		t.Errorf("wait for the whole budget = %v, ok = %v; want at most four hours", wait, ok)
 	}
 }
 
@@ -96,7 +124,7 @@ func TestUploadBudgetForgetsAddressesWhoseBucketIsFull(t *testing.T) {
 
 func TestUploadBudgetNilAllowsEverything(t *testing.T) {
 	var b *uploadBudget
-	if b != newUploadBudget(0) {
+	if b != newUploadBudget(0, 0) {
 		t.Fatal("a budget of 0 is not off")
 	}
 	release, _, ok := b.reserve("198.51.100.7", 100*gib)
