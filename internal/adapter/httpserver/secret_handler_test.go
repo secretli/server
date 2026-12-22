@@ -49,6 +49,8 @@ type mockSecretRepo struct {
 	deleteErr error
 	// wrongBlobTokens counts the wrong blob tokens tried on each secret.
 	wrongBlobTokens map[string]int
+	// uses counts the calls of UseRetrievalSession.
+	uses int
 }
 
 type mockRetrievalSession struct {
@@ -76,10 +78,14 @@ func (m *mockSecretRepo) GetSecret(_ context.Context, publicID string) (*domain.
 	return &secret, nil
 }
 
-func (m *mockSecretRepo) StartRetrievalSession(_ context.Context, publicID, blobTokenHash, deletionTokenHash, sessionTokenHash string, expiresAt, now time.Time, checkObject func(storageKey string) error) (*domain.Secret, error) {
+func (m *mockSecretRepo) StartRetrievalSession(_ context.Context, publicID, blobTokenHash, deletionTokenHash, sessionTokenHash string, openUntil, now time.Time, checkObject func(storageKey string) error) (*domain.RetrievalSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	// The same session again opens nothing.
+	if session, err := m.useSession(publicID, sessionTokenHash, openUntil, now); err == nil {
+		return session, nil
+	}
 	s, ok := m.secrets[publicID]
 	if !ok || !s.Readable(now) {
 		return nil, domain.ErrNotFound
@@ -98,6 +104,9 @@ func (m *mockSecretRepo) StartRetrievalSession(_ context.Context, publicID, blob
 			}
 		}
 		return nil, &domain.WrongBlobTokenError{AttemptsLeft: left}
+	}
+	if _, taken := m.sessions[sessionTokenHash]; taken {
+		return nil, domain.ErrConflict
 	}
 	byOwner := deletionTokenHash != "" && tokencrypto.TokensEqual(deletionTokenHash, s.DeletionTokenHash)
 	// Like the database, the caller gets the secret as it was read, with the
@@ -121,14 +130,27 @@ func (m *mockSecretRepo) StartRetrievalSession(_ context.Context, publicID, blob
 		s.Opened = true
 		read.Opened = true
 	}
+	expiresAt := earlier(openUntil, s.ExpiresAt)
 	m.sessions[sessionTokenHash] = mockRetrievalSession{publicID: publicID, expiresAt: expiresAt}
-	return &read, nil
+	return &domain.RetrievalSession{Secret: &read, ExpiresAt: expiresAt}, nil
 }
 
-func (m *mockSecretRepo) GetByRetrievalSession(_ context.Context, publicID, sessionTokenHash string, now time.Time) (*domain.Secret, error) {
+func earlier(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+func (m *mockSecretRepo) UseRetrievalSession(_ context.Context, publicID, sessionTokenHash string, openUntil, now time.Time) (*domain.RetrievalSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.uses++
+	return m.useSession(publicID, sessionTokenHash, openUntil, now)
+}
+
+func (m *mockSecretRepo) useSession(publicID, sessionTokenHash string, openUntil, now time.Time) (*domain.RetrievalSession, error) {
 	session, ok := m.sessions[sessionTokenHash]
 	if !ok || session.publicID != publicID || !session.expiresAt.After(now) {
 		return nil, domain.ErrForbidden
@@ -139,8 +161,10 @@ func (m *mockSecretRepo) GetByRetrievalSession(_ context.Context, publicID, sess
 	if !ok || !s.ExpiresAt.After(now) {
 		return nil, domain.ErrForbidden
 	}
+	session.expiresAt = earlier(openUntil, s.ExpiresAt)
+	m.sessions[sessionTokenHash] = session
 	secret := *s
-	return &secret, nil
+	return &domain.RetrievalSession{Secret: &secret, ExpiresAt: session.expiresAt}, nil
 }
 
 func (m *mockSecretRepo) Delete(_ context.Context, publicID string, now time.Time) error {
@@ -441,6 +465,148 @@ func TestStartRetrievalSession_BurnAfterReadClaimsOnce(t *testing.T) {
 
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("second session status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+}
+
+// openWithSession starts a retrieval session with a token the client chose.
+func openWithSession(h *SecretHandler, publicID, blobToken, sessionToken string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/secrets/"+publicID+"/retrieval-session", nil)
+	req.Header.Set(HeaderBlobToken, blobToken)
+	req.Header.Set(HeaderSessionToken, sessionToken)
+	rec := httptest.NewRecorder()
+	c := newEchoContext(req, rec)
+	c.SetPathValues(echo.PathValues{{Name: "publicID", Value: publicID}})
+	callHandler(c, h.StartRetrievalSession)
+	return rec
+}
+
+func TestStartRetrievalSession_TheSameSessionAgainIsAnsweredTheSame(t *testing.T) {
+	repo := newMockRepo()
+	fs := newMockFileStore()
+	h := NewSecretHandler(repo, fs)
+	publicID := testPublicID("lost answer")
+	blobToken := testToken("lost answer blob")
+	seedSecret(repo, fs, publicID, blobToken, testToken("lost answer deletion"), true)
+	chosen := testToken("chosen session")
+
+	for _, attempt := range []string{"first", "repeated"} {
+		rec := openWithSession(h, publicID, blobToken, chosen)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s: status = %d, want %d. body: %s", attempt, rec.Code, http.StatusCreated, rec.Body.String())
+		}
+		var body struct {
+			SessionToken  string `json:"session_token"`
+			BlobSize      int64  `json:"blob_size"`
+			BurnAfterRead bool   `json:"burn_after_read"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode: %v", attempt, err)
+		}
+		if body.SessionToken != chosen || body.BlobSize == 0 || !body.BurnAfterRead {
+			t.Errorf("%s: body = %+v, want the chosen token and the secret's size", attempt, body)
+		}
+	}
+
+	if rec := openWithSession(h, publicID, blobToken, testToken("another session")); rec.Code != http.StatusNotFound {
+		t.Errorf("another session: status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+}
+
+func TestStartRetrievalSession_RefusesAnUnfitSessionToken(t *testing.T) {
+	repo := newMockRepo()
+	fs := newMockFileStore()
+	h := NewSecretHandler(repo, fs)
+	blobToken := testToken("unfit session blob")
+	for _, label := range []string{"unfit one", "unfit two"} {
+		seedSecret(repo, fs, testPublicID(label), blobToken, testToken("unfit deletion"), true)
+	}
+
+	if rec := openWithSession(h, testPublicID("unfit one"), blobToken, "too-short"); rec.Code != http.StatusBadRequest {
+		t.Errorf("malformed token: status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if got := repo.secrets[testPublicID("unfit one")]; got.State != domain.SecretLive {
+		t.Errorf("a malformed token opened the secret: state = %q", got.State)
+	}
+
+	taken := testToken("taken session")
+	if rec := openWithSession(h, testPublicID("unfit one"), blobToken, taken); rec.Code != http.StatusCreated {
+		t.Fatalf("first use: status = %d, want %d", rec.Code, http.StatusCreated)
+	}
+	if rec := openWithSession(h, testPublicID("unfit two"), blobToken, taken); rec.Code != http.StatusConflict {
+		t.Errorf("taken token: status = %d, want %d", rec.Code, http.StatusConflict)
+	}
+	if got := repo.secrets[testPublicID("unfit two")]; got.State != domain.SecretLive {
+		t.Errorf("a taken token opened the secret: state = %q", got.State)
+	}
+}
+
+func TestRetrievalSession_TellsWhenItReallyEnds(t *testing.T) {
+	repo := newMockRepo()
+	fs := newMockFileStore()
+	h := NewSecretHandler(repo, fs)
+	publicID := testPublicID("nearly over")
+	blobToken := testToken("nearly over blob")
+	seedSecret(repo, fs, publicID, blobToken, testToken("nearly over deletion"), false)
+	expiresAt := time.Now().Add(5 * time.Minute)
+	repo.secrets[publicID].ExpiresAt = expiresAt
+	want := expiresAt.UTC().Format(time.RFC3339)
+
+	rec := openWithSession(h, publicID, blobToken, testToken("nearly over session"))
+	var body struct {
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.ExpiresAt != want {
+		t.Errorf("expires_at = %q, want the secret's own expiry %q", body.ExpiresAt, want)
+	}
+
+	rec = readTestRange(h, publicID, testToken("nearly over session"), "bytes=0-3")
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("range status = %d, want %d", rec.Code, http.StatusPartialContent)
+	}
+	if got := rec.Header().Get(HeaderSessionExpiresAt); got != want {
+		t.Errorf("%s = %q, want %q", HeaderSessionExpiresAt, got, want)
+	}
+}
+
+func readTestRange(h *SecretHandler, publicID, sessionToken, byteRange string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/secrets/"+publicID+"/blob", nil)
+	req.Header.Set("Authorization", "Bearer "+sessionToken)
+	req.Header.Set("Range", byteRange)
+	rec := httptest.NewRecorder()
+	c := newEchoContext(req, rec)
+	c.SetPathValues(echo.PathValues{{Name: "publicID", Value: publicID}})
+	callHandler(c, h.RetrieveSecretRange)
+	return rec
+}
+
+// A range that takes longer than a session lasts keeps the session open
+// while its bytes flow, so that the next range still finds it.
+func TestRetrieveSecretRange_KeepsTheSessionOpenWhileBytesFlow(t *testing.T) {
+	repo := newMockRepo()
+	fs := newMockFileStore()
+	h := NewSecretHandler(repo, fs)
+	h.renewEvery = 0
+	publicID := testPublicID("slow range")
+	blobToken := testToken("slow range blob")
+	seedSecret(repo, fs, publicID, blobToken, testToken("slow range deletion"), false)
+	sessionToken := startTestRetrievalSession(t, h, publicID, blobToken)
+
+	before := repo.uses
+	if rec := readTestRange(h, publicID, sessionToken, "bytes=0-8"); rec.Code != http.StatusPartialContent {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusPartialContent)
+	}
+	if renewals := repo.uses - before - 1; renewals < 1 {
+		t.Errorf("the session was renewed %d times while the range was read, want at least once", renewals)
+	}
+
+	h.renewEvery = time.Hour
+	before = repo.uses
+	readTestRange(h, publicID, sessionToken, "bytes=0-8")
+	if uses := repo.uses - before; uses != 1 {
+		t.Errorf("a quick range used the session %d times, want once", uses)
 	}
 }
 

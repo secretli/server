@@ -310,6 +310,18 @@ type retrievalSession struct {
 	SessionToken  string `json:"session_token"`
 	BlobSize      int64  `json:"blob_size"`
 	BurnAfterRead bool   `json:"burn_after_read"`
+	// ExpiresAt is when the session ends unless it reads on.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// startRetrievalAs opens a secret as the session the client chose, so that
+// it can be asked for again.
+func (a api) startRetrievalAs(s secret, sessionToken string) reply {
+	a.t.Helper()
+	return a.do(http.MethodPost, "/api/v1/secrets/"+s.publicID+"/retrieval-session", map[string]string{
+		"X-Blob-Token":    s.blobToken,
+		"X-Session-Token": sessionToken,
+	}, nil)
 }
 
 func (a api) startRetrieval(s secret, blobToken, deletionToken string) reply {

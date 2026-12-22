@@ -103,16 +103,26 @@ func openAs(repo *pgadapter.SecretRepo, publicID, session string, asOwner bool, 
 	if asOwner {
 		deletionHash = tokencrypto.TokenHash("deletion-token-" + publicID)
 	}
-	return repo.StartRetrievalSession(
+	return secretOf(repo.StartRetrievalSession(
 		context.Background(),
 		publicID,
 		tokencrypto.TokenHash("blob-token-"+publicID),
 		deletionHash,
 		tokencrypto.TokenHash(session),
-		now.Add(15*time.Minute),
+		now.Add(sessionLasts),
 		now,
 		objectStored,
-	)
+	))
+}
+
+// sessionLasts is how long openAs and download keep a session open.
+const sessionLasts = 15 * time.Minute
+
+func secretOf(session *domain.RetrievalSession, err error) (*domain.Secret, error) {
+	if err != nil {
+		return nil, err
+	}
+	return session.Secret, nil
 }
 
 func mustOpen(t *testing.T, repo *pgadapter.SecretRepo, publicID, session string, asOwner bool, now time.Time) *domain.Secret {
@@ -125,7 +135,7 @@ func mustOpen(t *testing.T, repo *pgadapter.SecretRepo, publicID, session string
 }
 
 func download(repo *pgadapter.SecretRepo, publicID, session string, now time.Time) (*domain.Secret, error) {
-	return repo.GetByRetrievalSession(context.Background(), publicID, tokencrypto.TokenHash(session), now)
+	return secretOf(repo.UseRetrievalSession(context.Background(), publicID, tokencrypto.TokenHash(session), now.Add(sessionLasts), now))
 }
 
 func mustGetSecret(t *testing.T, repo *pgadapter.SecretRepo, publicID string) *domain.Secret {
@@ -456,9 +466,9 @@ func TestSecretRepo_RecipientOpeningAReusableSecretMarksItOpened(t *testing.T) {
 	}
 
 	// A wrong deletion token is just a recipient.
-	got, err := repo.StartRetrievalSession(ctx, "reusable",
+	got, err := secretOf(repo.StartRetrievalSession(ctx, "reusable",
 		tokencrypto.TokenHash("blob-token-reusable"), tokencrypto.TokenHash("not-the-deletion-token"),
-		tokencrypto.TokenHash("recipient"), now.Add(15*time.Minute), now, objectStored)
+		tokencrypto.TokenHash("recipient"), now.Add(15*time.Minute), now, objectStored))
 	if err != nil {
 		t.Fatalf("recipient's open: %v", err)
 	}
@@ -512,8 +522,8 @@ func TestSecretRepo_StartRetrievalSessionRefusesAWrongBlobToken(t *testing.T) {
 
 // openWrong tries a wrong blob token on a secret made by newTestSecret.
 func openWrong(repo *pgadapter.SecretRepo, publicID string, now time.Time) (*domain.Secret, error) {
-	return repo.StartRetrievalSession(context.Background(), publicID,
-		tokencrypto.TokenHash("not-the-blob-token"), "", tokencrypto.TokenHash("wrong"), now.Add(15*time.Minute), now, objectStored)
+	return secretOf(repo.StartRetrievalSession(context.Background(), publicID,
+		tokencrypto.TokenHash("not-the-blob-token"), "", tokencrypto.TokenHash("wrong"), now.Add(15*time.Minute), now, objectStored))
 }
 
 func assertAttemptsLeft(t *testing.T, err error, want int) {
@@ -640,7 +650,7 @@ func TestSecretRepo_ConcurrentOpensOfAOneTimeSecretSucceedOnce(t *testing.T) {
 	}
 }
 
-func TestSecretRepo_GetByRetrievalSession(t *testing.T) {
+func TestSecretRepo_UseRetrievalSession(t *testing.T) {
 	pool := setupTestDB(t)
 	repo := pgadapter.NewSecretRepo(pool)
 	ctx := context.Background()
@@ -671,7 +681,7 @@ func TestSecretRepo_GetByRetrievalSession(t *testing.T) {
 		}
 	}
 
-	// A session longer than the secret ends with the secret.
+	// A session never outlasts the secret.
 	mustCreate(t, repo, newTestSecret("dl-short", now.Add(time.Minute)))
 	if _, err := repo.StartRetrievalSession(ctx, "dl-short", tokencrypto.TokenHash("blob-token-dl-short"), "",
 		tokencrypto.TokenHash("long-session"), now.Add(time.Hour), now, objectStored); err != nil {
@@ -679,6 +689,144 @@ func TestSecretRepo_GetByRetrievalSession(t *testing.T) {
 	}
 	if _, err := download(repo, "dl-short", "long-session", now.Add(time.Minute)); !errors.Is(err, domain.ErrForbidden) {
 		t.Errorf("expired secret: err = %v, want ErrForbidden", err)
+	}
+}
+
+// A client that lost the answer to opening a one-time secret asks again with
+// the same session token and gets the session it already has.
+func TestSecretRepo_StartingTheSameSessionAgainReturnsIt(t *testing.T) {
+	pool := setupTestDB(t)
+	repo := pgadapter.NewSecretRepo(pool)
+	now := moment(time.Now())
+	secret := newTestSecret("repeated", now.Add(time.Hour))
+	secret.BurnAfterRead = true
+	mustCreate(t, repo, secret)
+	mustOpen(t, repo, "repeated", "session", false, now)
+
+	later := now.Add(time.Minute)
+	again, err := repo.StartRetrievalSession(context.Background(), "repeated",
+		tokencrypto.TokenHash("blob-token-repeated"), "", tokencrypto.TokenHash("session"),
+		later.Add(sessionLasts), later, func(string) error {
+			t.Error("the repeat checked storage as if it opened the secret")
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("repeat: %v", err)
+	}
+	if again.Secret.StorageKey != secret.StorageKey || again.Secret.BlobSize != secret.BlobSize || !again.Secret.BurnAfterRead {
+		t.Errorf("repeat = %+v, want the secret the session reads", again.Secret)
+	}
+	if want := later.Add(sessionLasts); !again.ExpiresAt.Equal(want) {
+		t.Errorf("repeat ends at %v, want %v", again.ExpiresAt, want)
+	}
+	assertClosing(t, repo, secret)
+	if n := countRows(t, pool, "SELECT count(*) FROM retrieval_sessions WHERE public_id = 'repeated'"); n != 1 {
+		t.Errorf("%d sessions, want the one", n)
+	}
+
+	// Only that session: anybody else, and the same token once the session has
+	// ended, find the secret gone.
+	if _, err := openAs(repo, "repeated", "someone-else", false, later); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("another session: err = %v, want ErrNotFound", err)
+	}
+	if _, err := openAs(repo, "repeated", "session", false, later.Add(sessionLasts)); !errors.Is(err, domain.ErrNotFound) {
+		t.Errorf("the session after its end: err = %v, want ErrNotFound", err)
+	}
+}
+
+// A repeat may arrive while the first call still runs: it waits for the
+// secret's row and then finds the session, whichever of the two came first.
+func TestSecretRepo_StartingTheSameSessionAtOnceOpensOnce(t *testing.T) {
+	pool := setupTestDB(t)
+	repo := pgadapter.NewSecretRepo(pool)
+	now := moment(time.Now())
+	secret := newTestSecret("at-once", now.Add(time.Hour))
+	secret.BurnAfterRead = true
+	mustCreate(t, repo, secret)
+
+	const calls = 8
+	errs := make(chan error, calls)
+	for range calls {
+		go func() {
+			_, err := openAs(repo, "at-once", "session", false, now)
+			errs <- err
+		}()
+	}
+	for range calls {
+		if err := <-errs; err != nil {
+			t.Errorf("one of the calls: %v", err)
+		}
+	}
+	assertClosing(t, repo, secret)
+}
+
+// The token names one session. Taken by another secret's, it opens nothing.
+func TestSecretRepo_ATakenSessionTokenOpensNothing(t *testing.T) {
+	pool := setupTestDB(t)
+	repo := pgadapter.NewSecretRepo(pool)
+	now := moment(time.Now())
+	mustCreate(t, repo, newTestSecret("first", now.Add(time.Hour)))
+	secret := newTestSecret("second", now.Add(time.Hour))
+	secret.BurnAfterRead = true
+	mustCreate(t, repo, secret)
+	mustOpen(t, repo, "first", "session", false, now)
+
+	if _, err := openAs(repo, "second", "session", false, now); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+	if got := mustGetSecret(t, repo, "second"); !got.Readable(now) {
+		t.Errorf("state = %q, want the secret still live", got.State)
+	}
+	if _, err := download(repo, "second", "session", now); !errors.Is(err, domain.ErrForbidden) {
+		t.Errorf("download with the taken token: err = %v, want ErrForbidden", err)
+	}
+}
+
+func TestSecretRepo_ReadingKeepsTheSessionOpen(t *testing.T) {
+	pool := setupTestDB(t)
+	repo := pgadapter.NewSecretRepo(pool)
+	now := moment(time.Now())
+	secret := newTestSecret("slow-read", now.Add(time.Hour))
+	secret.BurnAfterRead = true
+	mustCreate(t, repo, secret)
+	mustOpen(t, repo, "slow-read", "session", false, now)
+
+	// A range every ten minutes, for longer than the session first had.
+	for minutes := 10; minutes <= 50; minutes += 10 {
+		at := now.Add(time.Duration(minutes) * time.Minute)
+		session, err := repo.UseRetrievalSession(context.Background(), "slow-read",
+			tokencrypto.TokenHash("session"), at.Add(sessionLasts), at)
+		if err != nil {
+			t.Fatalf("after %d minutes: %v", minutes, err)
+		}
+		want := at.Add(sessionLasts)
+		if want.After(secret.ExpiresAt) {
+			want = secret.ExpiresAt
+		}
+		if !session.ExpiresAt.Equal(want) {
+			t.Errorf("after %d minutes the session ends at %v, want %v", minutes, session.ExpiresAt, want)
+		}
+	}
+	// Not past the secret's expiry, however busy the download is.
+	if _, err := download(repo, "slow-read", "session", secret.ExpiresAt); !errors.Is(err, domain.ErrForbidden) {
+		t.Errorf("at the secret's expiry: err = %v, want ErrForbidden", err)
+	}
+}
+
+func TestSecretRepo_ASessionStartsNoLongerThanItsSecret(t *testing.T) {
+	pool := setupTestDB(t)
+	repo := pgadapter.NewSecretRepo(pool)
+	now := moment(time.Now())
+	mustCreate(t, repo, newTestSecret("nearly-over", now.Add(5*time.Minute)))
+
+	session, err := repo.StartRetrievalSession(context.Background(), "nearly-over",
+		tokencrypto.TokenHash("blob-token-nearly-over"), "", tokencrypto.TokenHash("session"),
+		now.Add(sessionLasts), now, objectStored)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if want := now.Add(5 * time.Minute); !session.ExpiresAt.Equal(want) {
+		t.Errorf("the session ends at %v, want the secret's expiry %v", session.ExpiresAt, want)
 	}
 }
 

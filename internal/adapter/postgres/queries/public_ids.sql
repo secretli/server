@@ -1,13 +1,15 @@
--- name: RegisterPublicID :exec
--- Takes a public id until expires_at. A second upload with the same id fails
--- on the primary key, whatever became of the secret that took it first.
+-- name: RegisterPublicID :execrows
+-- Takes a public id until expires_at, or no row if it is taken, whatever
+-- became of the secret that took it first. A taken id is no error to
+-- Postgres, which would write the id to its log.
 INSERT INTO public_ids (
     public_id,
     expires_at
 )
 VALUES (
     $1, $2
-);
+)
+ON CONFLICT (public_id) DO NOTHING;
 
 -- name: SetPublicIDExpiry :exec
 -- The completed upload gives the secret, and so its id, the final expiry.

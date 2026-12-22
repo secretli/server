@@ -39,7 +39,11 @@ type SecretRepo interface {
 	// ErrNotFound.
 	GetSecret(ctx context.Context, publicID string) (*Secret, error)
 	// StartRetrievalSession checks the blob token of a readable secret and
-	// opens a session to read its object. Opening a one-time secret closes
+	// opens a session to read its object, until openUntil or the secret's
+	// expiry, whichever comes first. Starting a session that is already open
+	// returns it again and opens nothing, so a client that chose the session's
+	// token can repeat the call after losing the answer. A token that is taken
+	// otherwise yields ErrConflict and leaves the secret as it was. Opening a one-time secret closes
 	// it; a recipient opening a reusable one marks it opened. deletionTokenHash,
 	// when the caller has one, marks the owner, whose opening of a reusable
 	// secret does not count. It returns ErrNotFound unless the secret is
@@ -48,10 +52,11 @@ type SecretRepo interface {
 	// the secret is deleted. Before a one-time secret closes, checkObject must
 	// find its object in storage; if it fails, the secret stays as it was and
 	// its error is returned.
-	StartRetrievalSession(ctx context.Context, publicID, blobTokenHash, deletionTokenHash, sessionTokenHash string, expiresAt, now time.Time, checkObject func(storageKey string) error) (*Secret, error)
-	// GetByRetrievalSession returns the secret a valid session may still
-	// download, live or closing, or ErrForbidden.
-	GetByRetrievalSession(ctx context.Context, publicID, sessionTokenHash string, now time.Time) (*Secret, error)
+	StartRetrievalSession(ctx context.Context, publicID, blobTokenHash, deletionTokenHash, sessionTokenHash string, openUntil, now time.Time, checkObject func(storageKey string) error) (*RetrievalSession, error)
+	// UseRetrievalSession returns the secret a valid session may still
+	// download, live or closing, or ErrForbidden, and keeps the session open
+	// until openUntil or the secret's expiry, whichever comes first.
+	UseRetrievalSession(ctx context.Context, publicID, sessionTokenHash string, openUntil, now time.Time) (*RetrievalSession, error)
 	// Delete deletes a readable secret and dooms its object, in one
 	// transaction; nothing about the secret is kept. It returns ErrNotFound
 	// if the secret is not readable (any more).

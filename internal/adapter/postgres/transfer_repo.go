@@ -7,14 +7,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/secretli/server/internal/adapter/postgres/dbsqlc"
 	"github.com/secretli/server/internal/domain"
 )
-
-// transferPrimaryKey is the constraint a reused transfer id violates.
-const transferPrimaryKey = "code_transfers_pkey"
 
 func (r *SecretRepo) CreateTransfer(ctx context.Context, t *domain.Transfer, maxNameplate int, now time.Time) error {
 	tx, err := r.pool.Begin(ctx)
@@ -37,7 +33,7 @@ func (r *SecretRepo) CreateTransfer(ctx context.Context, t *domain.Transfer, max
 	if err != nil {
 		return fmt.Errorf("find free nameplate: %w", err)
 	}
-	err = qtx.CreateTransfer(ctx, dbsqlc.CreateTransferParams{
+	created, err := qtx.CreateTransfer(ctx, dbsqlc.CreateTransferParams{
 		TransferID:      t.TransferID,
 		Nameplate:       nameplate,
 		SenderTokenHash: t.SenderTokenHash,
@@ -46,11 +42,11 @@ func (r *SecretRepo) CreateTransfer(ctx context.Context, t *domain.Transfer, max
 		CreatedAt:       timestamptz(t.CreatedAt),
 		ExpiresAt:       timestamptz(t.ExpiresAt),
 	})
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.ConstraintName == transferPrimaryKey {
-		return domain.ErrDuplicate
-	}
 	if err != nil {
 		return fmt.Errorf("insert transfer: %w", err)
+	}
+	if created == 0 {
+		return domain.ErrDuplicate
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit create transfer: %w", err)

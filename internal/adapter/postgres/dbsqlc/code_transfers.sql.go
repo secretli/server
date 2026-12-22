@@ -164,7 +164,7 @@ func (q *Queries) CloseTransfer(ctx context.Context, arg CloseTransferParams) (i
 	return result.RowsAffected(), nil
 }
 
-const createTransfer = `-- name: CreateTransfer :exec
+const createTransfer = `-- name: CreateTransfer :execrows
 INSERT INTO code_transfers (
     transfer_id,
     nameplate,
@@ -177,6 +177,7 @@ INSERT INTO code_transfers (
 VALUES (
     $1, $2, $3, $4, $5, $6, $7
 )
+ON CONFLICT (transfer_id) DO NOTHING
 `
 
 type CreateTransferParams struct {
@@ -189,8 +190,10 @@ type CreateTransferParams struct {
 	ExpiresAt       pgtype.Timestamptz
 }
 
-func (q *Queries) CreateTransfer(ctx context.Context, arg CreateTransferParams) error {
-	_, err := q.db.Exec(ctx, createTransfer,
+// No row if the transfer id is taken: as with public ids, an error would
+// write it to Postgres' log.
+func (q *Queries) CreateTransfer(ctx context.Context, arg CreateTransferParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createTransfer,
 		arg.TransferID,
 		arg.Nameplate,
 		arg.SenderTokenHash,
@@ -199,7 +202,10 @@ func (q *Queries) CreateTransfer(ctx context.Context, arg CreateTransferParams) 
 		arg.CreatedAt,
 		arg.ExpiresAt,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteEndedTransfers = `-- name: DeleteEndedTransfers :execrows
