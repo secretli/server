@@ -7,13 +7,13 @@ Restoring the database to an earlier point in time T (CloudNativePG recovery fro
 
 Links shared after T no longer work, and transfers under way at T expire on their own. Neither can be repaired.
 
-This has not been rehearsed against a real restore. Read each step before running it, and do the dry runs.
+What has been rehearsed, on 2026-12-22 with PostgreSQL 19 and SeaweedFS on one machine: a dump taken at T and restored into a new database, with a one-time secret opened, a reusable one deleted and another uploaded after T. Step 1 found the first two missing and the third an orphan, and nothing else. The statements that delete, in steps 2 and 3, were only checked for what they select, and none of this has been done after a real restore in production. Read each step before running it, and do the dry runs.
 
 ## Before you start
 
 - Stop the server while you reconcile, so that its cleanup does not race you: `kubectl -n secretli scale deployment/secretli --replicas=0`. Leave the web app running; it shows an error while the API is down.
-- Every Hetzner credential opens every bucket in the project, `secretli-db-backups` included. Every command below names `secretli-files` explicitly. Run each delete with `--dry-run` first.
-- The commands assume the local rclone remote `hetzner:` and a `psql` session on the restored primary, for example through `kpg connect secretli/secretli-db -- psql`.
+- The bucket `secretli-files` is in the app project. The database backups are not: they are in `patrickscheid-k8s-secretli-db` in the separate backup project, which this credential does not open. A Hetzner credential opens every bucket of its project, so every command below names `secretli-files` explicitly. Run each delete with `--dry-run` first.
+- The commands assume the local rclone remote `hetzner:` with the app project's credential and a `psql` session on the restored primary, for example through `kpg connect secretli/secretli-db -- psql`.
 
 ## 1. Compare the ledger with the bucket
 
@@ -26,12 +26,15 @@ The keys of the objects the ledger counts as stored and not doomed:
 The keys in the bucket, in the same form (`blobs/…`):
 
 ```sh
-rclone lsf --files-only hetzner:secretli-files/blobs/ | sed 's|^|blobs/|' | sort > bucket.txt
+rclone lsf --files-only hetzner:secretli-files/blobs/ | sed 's|^|blobs/|' > bucket.txt
 ```
 
-Then the two differences:
+Then the two differences. `comm` needs both files sorted the same way, whatever the database's and the shell's own orders are:
 
 ```sh
+export LC_ALL=C
+sort -o ledger.txt ledger.txt
+sort -o bucket.txt bucket.txt
 comm -23 ledger.txt bucket.txt > missing.txt    # in the ledger, not in the bucket
 comm -13 ledger.txt bucket.txt > orphans.txt    # in the bucket, not in the ledger
 wc -l missing.txt orphans.txt
@@ -74,4 +77,4 @@ Within a minute the cleanup has removed the doomed objects of step 2. Running st
 
 ## What a restore cannot undo
 
-A one-time secret opened after T comes back unopened. It stays unreadable only because the cleanup removed its object after the opening, which it does within about a minute. A secret opened in the last minute before the server stopped may still have its object, and step 1 does not tell it apart from one nobody opened: the restore makes it readable once more. Nothing in the database tells such a secret apart afterwards. The later the restore point, the fewer openings it undoes: restore to the latest point the backups allow.
+A one-time secret opened after T comes back unopened. It stays unreadable only because the cleanup removed its object, which it does within a minute of the end of the download's session, and that is 15 minutes after the download's last request. A secret opened in the last quarter of an hour before the server stopped may therefore still have its object, and step 1 does not tell it apart from one nobody opened: the restore makes it readable once more. To rule that out, leave the server running on the old database for 16 minutes after its last opening, if that database still works, before stopping it. Nothing in the database tells such a secret apart afterwards. The later the restore point, the fewer openings it undoes: restore to the latest point the backups allow.
