@@ -18,18 +18,19 @@ const uploadBudgetSweepEvery = 10 * time.Minute
 // Each address has a bucket that holds size bytes and refills at perHour an
 // hour. The first is what a visitor may share at once, the second what an
 // address may keep up: over the week a secret can live, it bounds how much of
-// the cap one address can hold. Starting an upload takes its declared size; a start that fails
-// gives it back. Like the rate limits, it lives in memory only and per server
-// instance, and an address whose bucket is full again is forgotten: nothing
-// about it is kept that the next request wouldn't rebuild.
+// the cap one address can hold. Starting an upload takes its declared size; a
+// start that fails gives it back. Like the rate limits, it lives in memory
+// only and per server instance, and an address whose bucket is full again is
+// forgotten, also when no other upload comes: nothing about it is kept that
+// the next request wouldn't rebuild.
 type uploadBudget struct {
 	size    int64
 	perHour int64
 	now     func() time.Time
 
-	mu        sync.Mutex
-	buckets   map[string]*budgetBucket
-	lastSweep time.Time
+	mu       sync.Mutex
+	buckets  map[string]*budgetBucket
+	sweeping bool // a sweep is due
 }
 
 // budgetBucket is the bytes an address has left, as of last.
@@ -62,7 +63,7 @@ func (b *uploadBudget) reserve(address string, n int64) (release func(), wait ti
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
-	b.sweep(now)
+	b.sweepLater()
 	bucket, found := b.buckets[address]
 	if !found {
 		bucket = &budgetBucket{left: float64(b.size), last: now}
@@ -94,18 +95,31 @@ func (b *uploadBudget) timeFor(bytes float64) time.Duration {
 	return time.Duration(bytes / float64(b.perHour) * float64(time.Hour))
 }
 
-// sweep forgets the addresses whose bucket is full again.
-func (b *uploadBudget) sweep(now time.Time) {
-	if now.Sub(b.lastSweep) < uploadBudgetSweepEvery {
-		return
+// sweepLater has a sweep run in a while, unless one is due already. The
+// caller holds the lock.
+func (b *uploadBudget) sweepLater() {
+	if !b.sweeping {
+		b.sweeping = true
+		time.AfterFunc(uploadBudgetSweepEvery, b.sweep)
 	}
+}
+
+// sweep forgets the addresses whose bucket is full again, and comes back for
+// the others.
+func (b *uploadBudget) sweep() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
 	for address, bucket := range b.buckets {
 		b.refill(bucket, now)
 		if bucket.left >= float64(b.size) {
 			delete(b.buckets, address)
 		}
 	}
-	b.lastSweep = now
+	b.sweeping = false
+	if len(b.buckets) > 0 {
+		b.sweepLater()
+	}
 }
 
 // retryAfterSeconds is a wait as a Retry-After value: whole seconds, rounded
