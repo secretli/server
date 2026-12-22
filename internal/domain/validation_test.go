@@ -61,7 +61,7 @@ func TestValidToken(t *testing.T) {
 }
 
 func TestValidEncryptedMeta(t *testing.T) {
-	nonceV2 := rawURL(strings.Repeat("2", metadataV2NonceLength))
+	nonceV2 := rawURL(strings.Repeat("2", metadataNonceLength))
 	ciphertext := rawURL("ciphertext")
 
 	tests := []struct {
@@ -72,11 +72,12 @@ func TestValidEncryptedMeta(t *testing.T) {
 		{name: "valid v2", envelope: "v2$" + nonceV2 + "$" + ciphertext, want: true},
 		{name: "empty", envelope: "", want: false},
 		{name: "rejects v1", envelope: "v1$" + nonceV2 + "$" + ciphertext, want: false},
-		{name: "bad version", envelope: "v3$" + nonceV2 + "$" + ciphertext, want: false},
+		{name: "valid v3", envelope: "v3$" + nonceV2 + "$" + ciphertext, want: true},
+		{name: "bad version", envelope: "v4$" + nonceV2 + "$" + ciphertext, want: false},
 		{name: "missing part", envelope: "v2$" + nonceV2, want: false},
 		{name: "extra part", envelope: "v2$" + nonceV2 + "$" + ciphertext + "$extra", want: false},
 		{name: "bad nonce base64url", envelope: "v2$" + strings.Repeat("A", 15) + "+$" + ciphertext, want: false},
-		{name: "wrong nonce length", envelope: "v2$" + rawURL(strings.Repeat("1", metadataV2NonceLength-1)) + "$" + ciphertext, want: false},
+		{name: "wrong nonce length", envelope: "v2$" + rawURL(strings.Repeat("1", metadataNonceLength-1)) + "$" + ciphertext, want: false},
 		{name: "empty ciphertext", envelope: "v2$" + nonceV2 + "$", want: false},
 		{name: "bad ciphertext char", envelope: "v2$" + nonceV2 + "$cipher+", want: false},
 		{name: "bad ciphertext base64", envelope: "v2$" + nonceV2 + "$A", want: false},
