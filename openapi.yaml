@@ -1,0 +1,634 @@
+# The server's HTTP API, for people writing a client. The tests hold it to
+# the server: TestOpenAPIDescribesEveryRoute and TestOpenAPIListsEveryErrorCode
+# compare it with the code, and apitest checks every answer of a running
+# server against it.
+#
+# What the tokens are derived from and how the bytes are encrypted is not the
+# server's business: https://github.com/secretli/format/blob/main/spec/FORMAT.md
+openapi: 3.1.0
+info:
+  title: Secretli
+  version: "1"
+  summary: Stores and hands out end-to-end encrypted secrets it cannot read.
+  license:
+    name: See the repository
+    url: https://github.com/secretli/server
+servers:
+  - url: https://secretli.app
+paths:
+  /api/v1/secrets/uploads:
+    post:
+      operationId: startUpload
+      summary: Start an upload session for a new secret
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewUpload" }
+      responses:
+        "201":
+          description: The session. The secret exists once the upload completes.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/RetryLater" }
+  /api/v1/secrets/uploads/{sessionID}/parts/{partNumber}:
+    put:
+      operationId: uploadPart
+      summary: Upload one part
+      description: >-
+        Part n starts at (n-1) * part_size and is exactly part_size long, but
+        for the last, which holds the rest. The same part again is answered
+        the same.
+      security: [{ upload: [] }]
+      parameters:
+        - $ref: "#/components/parameters/UploadSessionID"
+        - name: partNumber
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: X-Part-Offset
+          in: header
+          required: true
+          schema: { type: integer, minimum: 0 }
+        - name: X-Part-Size
+          in: header
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: X-Part-SHA256
+          in: header
+          required: true
+          description: SHA-256 of the part, in lower-case hex.
+          schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: {}
+      responses:
+        "200":
+          description: The part is stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Part" }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/RetryLater" }
+  /api/v1/secrets/uploads/{sessionID}/complete:
+    post:
+      operationId: completeUpload
+      summary: Turn the parts into the secret
+      description: Repeating it is answered the same.
+      security: [{ upload: [] }]
+      parameters:
+        - $ref: "#/components/parameters/UploadSessionID"
+      responses:
+        "201":
+          description: The secret can be opened. Its lifetime counts from now.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [expires_at]
+                properties:
+                  expires_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/RetryLater" }
+  /api/v1/secrets/uploads/{sessionID}:
+    delete:
+      operationId: abandonUpload
+      summary: Abandon an upload
+      security: [{ upload: [] }]
+      parameters:
+        - $ref: "#/components/parameters/UploadSessionID"
+      responses:
+        "204": { description: Abandoned; the public id is free again. }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+  /api/v1/secrets/{publicID}/meta:
+    get:
+      operationId: readMetadata
+      summary: Read the encrypted metadata, without opening the secret
+      parameters:
+        - $ref: "#/components/parameters/PublicID"
+        - name: X-Metadata-Token
+          in: header
+          required: true
+          schema: { $ref: "#/components/schemas/Token" }
+      responses:
+        "200":
+          description: The metadata of a secret that can be opened.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Metadata" }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+  /api/v1/secrets/{publicID}/retrieval-session:
+    post:
+      operationId: openSecret
+      summary: Open the secret for reading
+      description: >-
+        Opening a one-time secret uses it up. A client that sends an
+        X-Session-Token of its own can repeat the request after losing the
+        answer: it gets the same session, and nothing is opened again. The
+        tenth wrong blob token deletes the secret.
+      parameters:
+        - $ref: "#/components/parameters/PublicID"
+        - name: X-Blob-Token
+          in: header
+          required: true
+          schema: { $ref: "#/components/schemas/Token" }
+        - name: X-Deletion-Token
+          in: header
+          description: Marks the owner, whose opening of a reusable secret does not count.
+          schema: { $ref: "#/components/schemas/Token" }
+        - name: X-Session-Token
+          in: header
+          description: 32 random bytes the client chose for this opening. Without it the server chooses.
+          schema: { $ref: "#/components/schemas/Token" }
+      responses:
+        "201":
+          description: The session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "400": { $ref: "#/components/responses/Error" }
+        "403":
+          description: The blob token is wrong; as a rule, the password.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/RetryLater" }
+  /api/v1/secrets/{publicID}/blob:
+    get:
+      operationId: readRange
+      summary: Read a byte range within a session
+      description: Reading keeps the session open.
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/PublicID"
+        - name: Range
+          in: header
+          required: true
+          description: One range with both ends, bytes=a-b, of at most 128 MiB.
+          schema: { type: string, pattern: "^bytes=[0-9]+-[0-9]+$" }
+      responses:
+        "206":
+          description: The range.
+          headers:
+            Content-Range: { required: true, schema: { type: string } }
+            X-Session-Expires-At:
+              required: true
+              description: When the session ends unless it reads on.
+              schema: { type: string, format: date-time }
+          content:
+            application/octet-stream: {}
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "416": { description: The range is not within the object or too long. }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/RetryLater" }
+  /api/v1/secrets/{publicID}:
+    delete:
+      operationId: deleteSecret
+      summary: Delete the secret for everyone, as its owner
+      parameters:
+        - $ref: "#/components/parameters/PublicID"
+        - name: X-Metadata-Token
+          in: header
+          required: true
+          schema: { $ref: "#/components/schemas/Token" }
+        - name: X-Deletion-Token
+          in: header
+          required: true
+          schema: { $ref: "#/components/schemas/Token" }
+      responses:
+        "204": { description: Deleted. }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+  /api/v1/transfers:
+    post:
+      operationId: openTransfer
+      summary: Open a short-code transfer with the sender's offer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transfer_id, version, offer, ek]
+              properties:
+                transfer_id: { $ref: "#/components/schemas/Token" }
+                version: { const: 2 }
+                offer: { $ref: "#/components/schemas/Bytes" }
+                ek: { $ref: "#/components/schemas/Bytes" }
+      responses:
+        "201":
+          description: The transfer, open for ten minutes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nameplate, sender_token, expires_at]
+                properties:
+                  nameplate: { type: integer, minimum: 1, maximum: 999 }
+                  sender_token: { $ref: "#/components/schemas/Token" }
+                  expires_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+  /api/v1/transfers/claim:
+    post:
+      operationId: claimTransfer
+      summary: Join the transfer under a nameplate, once
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [nameplate, version]
+              properties:
+                nameplate: { type: integer, minimum: 1, maximum: 999 }
+                version: { const: 2 }
+      responses:
+        "200":
+          description: The offer to answer.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transfer_id, receiver_token, version, offer, ek, expires_at]
+                properties:
+                  transfer_id: { $ref: "#/components/schemas/Token" }
+                  receiver_token: { $ref: "#/components/schemas/Token" }
+                  version: { const: 2 }
+                  offer: { $ref: "#/components/schemas/Bytes" }
+                  ek: { $ref: "#/components/schemas/Bytes" }
+                  expires_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+  /api/v1/transfers/{transferID}/answer:
+    post:
+      operationId: answerTransfer
+      summary: Write the receiver's answer, once
+      security: [{ transfer: [] }]
+      parameters:
+        - $ref: "#/components/parameters/TransferID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Answer" }
+      responses:
+        "204": { description: Written; the same answer again too. }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Ended" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+    get:
+      operationId: awaitAnswer
+      summary: Wait up to 25 seconds for the receiver's answer
+      security: [{ transfer: [] }]
+      parameters:
+        - $ref: "#/components/parameters/TransferID"
+      responses:
+        "200":
+          description: The answer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Answer" }
+        "204": { description: Not yet; ask again. }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Ended" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+  /api/v1/transfers/{transferID}/delivery:
+    post:
+      operationId: deliverTransfer
+      summary: Write the sealed link, once, which ends the transfer as done
+      security: [{ transfer: [] }]
+      parameters:
+        - $ref: "#/components/parameters/TransferID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Delivery" }
+      responses:
+        "204": { description: Written; the same delivery again too. }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Ended" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+    get:
+      operationId: awaitDelivery
+      summary: Wait up to 25 seconds for the sealed link
+      security: [{ transfer: [] }]
+      parameters:
+        - $ref: "#/components/parameters/TransferID"
+      responses:
+        "200":
+          description: The sealed link.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Delivery" }
+        "204": { description: Not yet; ask again. }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Ended" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+  /api/v1/transfers/{transferID}:
+    delete:
+      operationId: endTransfer
+      summary: End a transfer early
+      security: [{ transfer: [] }]
+      parameters:
+        - $ref: "#/components/parameters/TransferID"
+        - name: reason
+          in: query
+          schema: { type: string, enum: [cancelled, mismatch], default: cancelled }
+      responses:
+        "204": { description: Ended, or it had ended before. }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/RetryLater" }
+        "500": { $ref: "#/components/responses/Error" }
+  /api/v1/version:
+    get:
+      operationId: version
+      summary: The commit the server was built from
+      responses:
+        "200":
+          description: The version.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version]
+                properties:
+                  version: { type: string }
+  /api/v1/health/live:
+    get:
+      operationId: liveness
+      summary: Whether the process runs
+      responses:
+        "200": { $ref: "#/components/responses/Health" }
+  /api/v1/health/ready:
+    get:
+      operationId: readiness
+      summary: Whether the server can reach its database
+      responses:
+        "200": { $ref: "#/components/responses/Health" }
+        "503": { $ref: "#/components/responses/Health" }
+  /metrics:
+    get:
+      operationId: metrics
+      summary: Prometheus metrics, for the operator
+      responses:
+        "200":
+          description: The metrics.
+          content:
+            text/plain: {}
+        "401": { description: METRICS_TOKEN is set and the bearer token is not it. }
+components:
+  securitySchemes:
+    upload: { type: http, scheme: bearer, description: The upload_token of the session. }
+    session: { type: http, scheme: bearer, description: The session_token of the opening. }
+    transfer: { type: http, scheme: bearer, description: The side's own token. }
+  parameters:
+    PublicID:
+      name: publicID
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/PublicID" }
+    UploadSessionID:
+      name: sessionID
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Token" }
+    TransferID:
+      name: transferID
+      in: path
+      required: true
+      schema: { $ref: "#/components/schemas/Token" }
+  responses:
+    Error:
+      description: It did not work, and trying the same again would not help.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RetryLater:
+      description: Not now. The answer says when to try again.
+      headers:
+        Retry-After: { required: true, description: Seconds., schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Ended:
+      description: The transfer has ended; details.reason says how.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Health:
+      description: How it is.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: { type: string, enum: [ok, unavailable] }
+  schemas:
+    PublicID:
+      type: string
+      description: 16 bytes, unpadded base64url.
+      pattern: "^[A-Za-z0-9_-]{22}$"
+    Token:
+      type: string
+      description: 32 bytes, unpadded base64url.
+      pattern: "^[A-Za-z0-9_-]{43}$"
+    Bytes:
+      type: string
+      description: Bytes of a fixed length, unpadded base64url.
+      pattern: "^[A-Za-z0-9_-]+$"
+    NewUpload:
+      type: object
+      required: [public_id, metadata_token, blob_token, deletion_token, encrypted_meta, expiration, blob_size]
+      properties:
+        public_id: { $ref: "#/components/schemas/PublicID" }
+        metadata_token: { $ref: "#/components/schemas/Token" }
+        blob_token: { $ref: "#/components/schemas/Token" }
+        deletion_token: { $ref: "#/components/schemas/Token" }
+        encrypted_meta:
+          type: string
+          description: The metadata envelope, version$nonce$ciphertext.
+          pattern: "^v[23]\\$[A-Za-z0-9_-]{32}\\$[A-Za-z0-9_-]+$"
+          maxLength: 8192
+        expiration: { type: string, enum: [5m, 10m, 15m, 1h, 4h, 12h, 1d, 3d, 7d] }
+        burn_after_read: { type: boolean, default: false, description: Whether the secret opens once. }
+        blob_size: { type: integer, minimum: 1 }
+    Upload:
+      type: object
+      required: [session_id, upload_token, public_id, part_size, blob_size, expires_at, upload_expires_at, state]
+      properties:
+        session_id: { $ref: "#/components/schemas/Token" }
+        upload_token: { $ref: "#/components/schemas/Token" }
+        public_id: { $ref: "#/components/schemas/PublicID" }
+        part_size: { type: integer }
+        blob_size: { type: integer }
+        expires_at: { type: string, format: date-time, description: The secret's expiry if the upload completed at once. }
+        upload_expires_at: { type: string, format: date-time }
+        state: { const: pending }
+    Part:
+      type: object
+      required: [part_number, offset, size, sha256, etag]
+      properties:
+        part_number: { type: integer }
+        offset: { type: integer }
+        size: { type: integer }
+        sha256: { type: string }
+        etag: { type: string }
+    Metadata:
+      type: object
+      required: [encrypted_meta, blob_size, burn_after_read, expires_at, created_at, opened]
+      properties:
+        encrypted_meta: { type: string }
+        blob_size: { type: integer }
+        burn_after_read: { type: boolean }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        opened: { type: boolean, description: Whether a recipient has opened a reusable secret. }
+    Session:
+      type: object
+      required: [session_token, blob_size, burn_after_read, expires_at]
+      properties:
+        session_token: { $ref: "#/components/schemas/Token" }
+        blob_size: { type: integer }
+        burn_after_read: { type: boolean }
+        expires_at:
+          type: string
+          format: date-time
+          description: When the session ends unless it is read from. Never later than the secret's expiry.
+    Answer:
+      type: object
+      required: [share, ct, confirmation]
+      properties:
+        share: { $ref: "#/components/schemas/Bytes" }
+        ct: { $ref: "#/components/schemas/Bytes" }
+        confirmation: { $ref: "#/components/schemas/Bytes" }
+    Delivery:
+      type: object
+      required: [sealed]
+      properties:
+        sealed: { $ref: "#/components/schemas/Bytes" }
+    Error:
+      type: object
+      required: [error, code]
+      properties:
+        error: { type: string, description: For people; the wording may change. }
+        code: { $ref: "#/components/schemas/ErrorCode" }
+        details:
+          type: object
+          properties:
+            details: { type: array, items: { type: string }, description: What is wrong with a request's fields. }
+            attempts_left: { type: integer, description: With wrong_blob_token, how many more the secret takes. }
+            reason: { type: string, enum: [done, cancelled, mismatch, expired, client_too_old] }
+    ErrorCode:
+      type: string
+      description: For programs. Codes stay as they are; new ones may be added.
+      enum:
+        - bad_request
+        - forbidden
+        - not_found
+        - method_not_allowed
+        - conflict
+        - gone
+        - body_too_large
+        - unavailable
+        - internal
+        - rate_limited
+        - upload_budget_spent
+        - too_many_parts
+        - server_busy
+        - storage_full
+        - storage_unavailable
+        - secret_not_found
+        - wrong_metadata_token
+        - wrong_blob_token
+        - wrong_deletion_token
+        - session_token_taken
+        - session_ended
+        - file_too_large
+        - public_id_taken
+        - upload_not_found
+        - wrong_upload_token
+        - upload_over
+        - part_differs
+        - parts_rejected
+        - transfer_not_found
+        - wrong_transfer_token
+        - transfer_claimed
+        - transfer_id_taken
+        - transfer_already_written
+        - transfer_not_ready
+        - transfer_ended
+        - too_many_transfers
+        - client_too_old

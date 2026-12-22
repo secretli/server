@@ -55,7 +55,7 @@ func (q *Queries) DeletePublicIDs(ctx context.Context, publicIds []string) error
 	return err
 }
 
-const registerPublicID = `-- name: RegisterPublicID :exec
+const registerPublicID = `-- name: RegisterPublicID :execrows
 INSERT INTO public_ids (
     public_id,
     expires_at
@@ -63,6 +63,7 @@ INSERT INTO public_ids (
 VALUES (
     $1, $2
 )
+ON CONFLICT (public_id) DO NOTHING
 `
 
 type RegisterPublicIDParams struct {
@@ -70,11 +71,15 @@ type RegisterPublicIDParams struct {
 	ExpiresAt pgtype.Timestamptz
 }
 
-// Takes a public id until expires_at. A second upload with the same id fails
-// on the primary key, whatever became of the secret that took it first.
-func (q *Queries) RegisterPublicID(ctx context.Context, arg RegisterPublicIDParams) error {
-	_, err := q.db.Exec(ctx, registerPublicID, arg.PublicID, arg.ExpiresAt)
-	return err
+// Takes a public id until expires_at, or no row if it is taken, whatever
+// became of the secret that took it first. A taken id is no error to
+// Postgres, which would write the id to its log.
+func (q *Queries) RegisterPublicID(ctx context.Context, arg RegisterPublicIDParams) (int64, error) {
+	result, err := q.db.Exec(ctx, registerPublicID, arg.PublicID, arg.ExpiresAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setPublicIDExpiry = `-- name: SetPublicIDExpiry :exec

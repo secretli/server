@@ -58,6 +58,52 @@ func TestAOneTimeSecretOpensOnceAndItsDownloadCompletes(t *testing.T) {
 	a.readRange(s, session, 0, len(s.blob)-1)
 }
 
+func TestOpeningCanBeRepeatedAfterALostAnswer(t *testing.T) {
+	a := server(t)
+	s := newSecret(t, 4096, true)
+	a.upload(s)
+
+	chosen := b64(randomBytes(t, 32))
+	var first, again retrievalSession
+	a.startRetrievalAs(s, chosen).expect(t, "open", http.StatusCreated, &first)
+	a.startRetrievalAs(s, chosen).expect(t, "the same again", http.StatusCreated, &again)
+	if first.SessionToken != chosen || again.SessionToken != chosen || again.BlobSize != first.BlobSize || !again.BurnAfterRead {
+		t.Errorf("sessions = %+v, then %+v; want the chosen one twice", first, again)
+	}
+	a.readRange(s, again, 0, len(s.blob)-1)
+
+	// It stays opened once: another session finds nothing.
+	a.startRetrievalAs(s, b64(randomBytes(t, 32))).expect(t, "another session", http.StatusNotFound, nil)
+	a.expectNotThere(s, "after opening")
+
+	// A token that is not one opens nothing, and neither does one in use.
+	other := newSecret(t, 256, true)
+	a.upload(other)
+	a.startRetrievalAs(other, "short").expect(t, "malformed session token", http.StatusBadRequest, nil)
+	a.startRetrievalAs(other, chosen).expect(t, "session token in use", http.StatusConflict, nil)
+	a.startRetrieval(other, other.blobToken, "").expect(t, "open after both", http.StatusCreated, nil)
+}
+
+func TestASessionEndsWithItsSecretAtTheLatest(t *testing.T) {
+	a := server(t)
+	s := newSecret(t, 1024, true)
+	s.expiration = "5m"
+	done := a.upload(s)
+
+	var session retrievalSession
+	a.startRetrieval(s, s.blobToken, "").expect(t, "open", http.StatusCreated, &session)
+	if !session.ExpiresAt.Equal(done.ExpiresAt) {
+		t.Errorf("the session ends at %v, want the secret's expiry %v", session.ExpiresAt, done.ExpiresAt)
+	}
+	header := bearer(session.SessionToken)
+	header["Range"] = "bytes=0-99"
+	r := a.do(http.MethodGet, "/api/v1/secrets/"+s.publicID+"/blob", header, nil)
+	r.expect(t, "range", http.StatusPartialContent, nil)
+	if got, want := r.header.Get("X-Session-Expires-At"), done.ExpiresAt.UTC().Format(time.RFC3339); got != want {
+		t.Errorf("X-Session-Expires-At = %q, want %q", got, want)
+	}
+}
+
 func TestAOneTimeSecretOpenedByItsOwnerIsGoneToo(t *testing.T) {
 	a := server(t)
 	s := newSecret(t, 512, true)

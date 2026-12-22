@@ -47,6 +47,13 @@
   ],
   "packageRules": [
     {
+      "description": "The images the server is built from and runs in are named by digest",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "pinDigests": true
+    },
+    {
       "description": "The tests and docker/docker-compose.yml run the same SeaweedFS and Postgres, so each major version moves in one pull request; the others go with the weekly group",
       "matchPackageNames": [
         "chrislusf/seaweedfs"

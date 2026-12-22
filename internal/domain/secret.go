@@ -63,6 +63,14 @@ type Secret struct {
 	Opened bool
 }
 
+// RetrievalSession is a running download of a secret.
+type RetrievalSession struct {
+	Secret *Secret
+	// ExpiresAt is when the session ends unless it reads on. It is never past
+	// the secret's expiry.
+	ExpiresAt time.Time
+}
+
 // Readable reports whether the secret can be read at now.
 func (s *Secret) Readable(now time.Time) bool {
 	return s.State == SecretLive && s.ExpiresAt.After(now)

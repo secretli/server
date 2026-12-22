@@ -2,14 +2,20 @@ package httpserver
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 const gib = 1024 * 1024 * 1024
 
 // budgetAt is a budget whose clock the test moves.
-func budgetAt(perHour int64, now *time.Time) *uploadBudget {
-	b := newUploadBudget(perHour)
+func budgetAt(size int64, now *time.Time) *uploadBudget {
+	return slowBudgetAt(size, size, now)
+}
+
+// slowBudgetAt is one that refills at a rate of its own.
+func slowBudgetAt(size, perHour int64, now *time.Time) *uploadBudget {
+	b := newUploadBudget(size, perHour)
 	b.now = func() time.Time { return *now }
 	return b
 }
@@ -52,6 +58,29 @@ func TestUploadBudgetRefillsOverTime(t *testing.T) {
 	}
 }
 
+// What an address may keep up is less than what it may share at once, so
+// that one address cannot fill the storage cap within the week a secret can
+// live: 4 GiB, then 1 GiB an hour, is under 175 GiB a week.
+func TestUploadBudgetRefillsSlowerThanItEmpties(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	b := slowBudgetAt(4*gib, gib, &now)
+	uploads := 0
+	for end := now.Add(7 * 24 * time.Hour); now.Before(end); now = now.Add(time.Minute) {
+		for {
+			if _, _, ok := b.reserve("198.51.100.7", gib); !ok {
+				break
+			}
+			uploads++
+		}
+	}
+	if uploads < 165 || uploads > 175 {
+		t.Errorf("one address uploaded %d GiB in a week, want about 171", uploads)
+	}
+	if _, wait, ok := b.reserve("198.51.100.7", 4*gib); ok || wait > 4*time.Hour {
+		t.Errorf("wait for the whole budget = %v, ok = %v; want at most four hours", wait, ok)
+	}
+}
+
 func TestUploadBudgetReleaseGivesTheBytesBack(t *testing.T) {
 	now := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 	b := budgetAt(4*gib, &now)
@@ -73,30 +102,42 @@ func TestUploadBudgetRefusesMoreThanItEverHolds(t *testing.T) {
 	}
 }
 
-func TestUploadBudgetForgetsAddressesWhoseBucketIsFull(t *testing.T) {
-	now := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
-	b := budgetAt(4*gib, &now)
-	b.reserve("198.51.100.7", gib)
-	b.reserve("203.0.113.9", 4*gib)
+// An address is forgotten once its budget is full again, without waiting for
+// anyone's next upload.
+func TestUploadBudgetForgetsAddressesWithAFullBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newUploadBudget(4*gib, gib)
+		knows := func(address string) bool {
+			synctest.Wait()
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			_, found := b.buckets[address]
+			return found
+		}
+		b.reserve("198.51.100.7", gib)  // back within the hour
+		b.reserve("203.0.113.9", 4*gib) // back in four
 
-	// Half an hour later the first bucket is full again, the second isn't.
-	now = now.Add(30 * time.Minute)
-	b.reserve("192.0.2.1", 1)
-	b.mu.Lock()
-	_, first := b.buckets["198.51.100.7"]
-	_, second := b.buckets["203.0.113.9"]
-	b.mu.Unlock()
-	if first {
-		t.Error("an address whose budget is full again is still remembered")
-	}
-	if !second {
-		t.Error("an address still using its budget was forgotten")
-	}
+		time.Sleep(59 * time.Minute)
+		if !knows("198.51.100.7") {
+			t.Error("an address still using its budget was forgotten")
+		}
+		time.Sleep(12 * time.Minute)
+		if knows("198.51.100.7") {
+			t.Error("an address with a full budget is still remembered")
+		}
+		if !knows("203.0.113.9") {
+			t.Error("an address still using its budget was forgotten")
+		}
+		time.Sleep(3 * time.Hour)
+		if knows("203.0.113.9") {
+			t.Error("the whole budget is back and the address still remembered")
+		}
+	})
 }
 
 func TestUploadBudgetNilAllowsEverything(t *testing.T) {
 	var b *uploadBudget
-	if b != newUploadBudget(0) {
+	if b != newUploadBudget(0, 0) {
 		t.Fatal("a budget of 0 is not off")
 	}
 	release, _, ok := b.reserve("198.51.100.7", 100*gib)

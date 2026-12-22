@@ -107,7 +107,8 @@ func (a *App) registerRoutes() (*metrics.SecretMetrics, error) {
 	transferCloseGroup.DELETE("/:transferID", th.CloseTransfer)
 
 	uh := NewUploadHandler(a.secretRepo, a.fileStore, a.cfg.MaxFileSize, secretMetrics)
-	uh.budget = newUploadBudget(a.cfg.UploadBudgetBytesPerHour * int64(max(a.cfg.RateLimitMultiplier, 1)))
+	multiplier := int64(max(a.cfg.RateLimitMultiplier, 1))
+	uh.budget = newUploadBudget(a.cfg.UploadBudgetBytes*multiplier, a.cfg.UploadBudgetRefillBytesPerHour*multiplier)
 	uh.slots = newPartSlots(partSlotsPerInstance*max(a.cfg.RateLimitMultiplier, 1), partSlotsPerClient*max(a.cfg.RateLimitMultiplier, 1), partSlotWait)
 	uploads := e.Group("/api/v1/secrets/uploads")
 

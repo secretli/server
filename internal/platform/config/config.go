@@ -40,11 +40,14 @@ type Config struct {
 	// would. It is read once at startup and never from a request; production
 	// leaves it at 1.
 	RateLimitMultiplier int `env:"RATE_LIMIT_MULTIPLIER" default:"1"`
-	// UploadBudgetBytesPerHour is how many bytes one client address may
-	// declare for new uploads per hour and server instance, raised by
-	// RateLimitMultiplier like the rate limits. It must be at least
-	// MaxFileSize, or the largest upload could never start; 0 turns it off.
-	UploadBudgetBytesPerHour int64 `env:"UPLOAD_BUDGET_BYTES_PER_HOUR" default:"4294967296"`
+	// UploadBudgetBytes is how many bytes one client address may declare for
+	// new uploads at once, per server instance, and
+	// UploadBudgetRefillBytesPerHour how many it gets back every hour; both
+	// are raised by RateLimitMultiplier like the rate limits. The first must be
+	// at least MaxFileSize, or the largest upload could never start; 0 turns
+	// the budget off.
+	UploadBudgetBytes              int64 `env:"UPLOAD_BUDGET_BYTES" default:"4294967296"`
+	UploadBudgetRefillBytesPerHour int64 `env:"UPLOAD_BUDGET_REFILL_BYTES_PER_HOUR" default:"1073741824"`
 }
 
 func Load() (Config, error) {
@@ -56,8 +59,11 @@ func Load() (Config, error) {
 	if cfg.RateLimitMultiplier < 1 {
 		return Config{}, fmt.Errorf("RATE_LIMIT_MULTIPLIER must be a whole number of at least 1, got %d", cfg.RateLimitMultiplier)
 	}
-	if cfg.UploadBudgetBytesPerHour < 0 || (cfg.UploadBudgetBytesPerHour > 0 && cfg.UploadBudgetBytesPerHour < cfg.MaxFileSize) {
-		return Config{}, fmt.Errorf("UPLOAD_BUDGET_BYTES_PER_HOUR must be 0 or at least MAX_FILE_SIZE (%d), got %d", cfg.MaxFileSize, cfg.UploadBudgetBytesPerHour)
+	if cfg.UploadBudgetBytes < 0 || (cfg.UploadBudgetBytes > 0 && cfg.UploadBudgetBytes < cfg.MaxFileSize) {
+		return Config{}, fmt.Errorf("UPLOAD_BUDGET_BYTES must be 0 or at least MAX_FILE_SIZE (%d), got %d", cfg.MaxFileSize, cfg.UploadBudgetBytes)
+	}
+	if cfg.UploadBudgetBytes > 0 && cfg.UploadBudgetRefillBytesPerHour <= 0 {
+		return Config{}, fmt.Errorf("UPLOAD_BUDGET_REFILL_BYTES_PER_HOUR must be positive, got %d", cfg.UploadBudgetRefillBytesPerHour)
 	}
 	if u, err := url.Parse(cfg.S3.Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return Config{}, fmt.Errorf("S3_ENDPOINT must be a URL starting with http:// or https://, got %q", cfg.S3.Endpoint)

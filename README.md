@@ -6,17 +6,19 @@ The server cannot read what it stores. Keys are derived and used only by the cli
 
 ## What it does
 
-- **Uploads:** a secret arrives as a multipart upload session. Its parts are streamed into S3-compatible storage and assembled when the session completes, so no request ever carries the whole secret. Part n starts at (n−1) × 32 MiB and is exactly 32 MiB long, but for the last, which holds the rest; any other part is refused, so a session never stores more than it declared. A session that sends no new part for 30 minutes is abandoned, its reservation and its public id freed; the absolute limit stays 24 hours. Each client address may declare up to `UPLOAD_BUDGET_BYTES_PER_HOUR` for new uploads per hour, counted in memory only; past it, a start gets 429 with `Retry-After`. The secret's lifetime counts from the completed upload. Its times are kept to the minute, with one minute added so that it never lives shorter than chosen, and none of them tells how long the upload took.
-- **Retrieval:** the link's metadata token unlocks the encrypted metadata. Its blob token opens a 15-minute retrieval session that reads the bundle by byte range. Opening a one-time secret closes it: nobody can open it again, and only the download that opened it can still read it, until that session ends. It closes only once storage shows it holds the object, so a one-time secret opened while storage is down stays live. A wrong blob token, a wrong password as a rule, gets 403 with `details.attempts_left`; the tenth deletes the secret as its owner could, so a password can't be guessed at for the secret's whole lifetime.
+- **Uploads:** a secret arrives as a multipart upload session. Its parts are streamed into S3-compatible storage and assembled when the session completes, so no request ever carries the whole secret. Part n starts at (n−1) × 32 MiB and is exactly 32 MiB long, but for the last, which holds the rest; any other part is refused, so a session never stores more than it declared. A session that sends no new part for 30 minutes is abandoned, its reservation and its public id freed; the absolute limit stays 24 hours. Each client address may declare up to `UPLOAD_BUDGET_BYTES` for new uploads and gets `UPLOAD_BUDGET_REFILL_BYTES_PER_HOUR` back every hour, counted in memory only, where an address is forgotten once its budget is whole again, after four hours at the latest with the defaults; past it, a start gets 429 with `Retry-After`. The secret's lifetime counts from the completed upload. Its times are kept to the minute, with one minute added so that it never lives shorter than chosen, and none of them tells how long the upload took.
+- **Retrieval:** the link's metadata token unlocks the encrypted metadata. Its blob token opens a retrieval session that reads the bundle by byte range. A session stays open while it is read from and ends 15 minutes after its last request, never later than the secret expires; the answer that opens it (`expires_at`) and every range (`X-Session-Expires-At`) tell when. Opening a one-time secret closes it: nobody can open it again, and only the download that opened it can still read it, until that session ends. A client may choose the session's token itself (`X-Session-Token`, 32 random bytes) and, should it lose the answer, send the same request again: it gets the same session, and nothing is opened a second time. It closes only once storage shows it holds the object, so a one-time secret opened while storage is down stays live. A wrong blob token, a wrong password as a rule, gets 403 with `details.attempts_left`; the tenth deletes the secret as its owner could, so a password can't be guessed at for the secret's whole lifetime.
 - **Owner status:** a link can tell whether a recipient has opened a reusable secret. Never when. Once a secret is deleted, expires or, being one-time, has been opened, nothing about it is told: its link gets the same 404 as one that never existed.
 - **Deletion:** the owner link's deletion token removes a secret at once; its object leaves storage within a minute.
 - **Reserved links:** a public id stays taken until the expiry of the secret that took it, also after the secret was opened or deleted, so nobody holding the link can put other content under it (see [SECURITY.md](SECURITY.md)).
 - **Short-code hand-off:** a relay through which two devices pass a link after a password-authenticated key exchange. The server only sees public key-exchange values and ciphertext. It relays version 2 of the exchange, which adds an ML-KEM-768 encapsulation: the offer carries an encapsulation key (`ek`) next to the share and the answer a ciphertext (`ct`). Opening and claiming a transfer name the version (`"version": 2`); a request that names none, or version 1, is from a client from before and gets a 400 whose `details.reason` is `client_too_old`, before any nameplate is looked at.
 - **Cleanup:** a worker runs every minute. It forgets secrets past their expiry and opened one-time secrets whose download ended, frees public ids past their expiry, abandons uploads that ran out of time, and is the only code that deletes from storage: every object is on file from before it is written until after it is deleted, so storage never holds one the database has forgotten.
-- **Storage outages:** while object storage can't be reached or answers with server errors, every call that needs it (starting, uploading and completing an upload, opening a one-time secret, reading a range) gets 503 with `Retry-After`, which the clients wait out and repeat a few times; the cleanup removes in a later cycle whatever it could not remove. A one-time secret whose download an outage interrupts can still be lost once its session ends.
-- **Logs:** a request is logged by its route, not its path, so the logs don't say which secret was asked for.
+- **Storage outages:** while object storage can't be reached or answers with server errors, every call that needs it (starting, uploading and completing an upload, opening a one-time secret, reading a range) gets 503 with `Retry-After`, which the clients wait out and repeat a few times; the cleanup removes in a later cycle whatever it could not remove. A one-time secret whose download an outage interrupts can still be lost once its session has ended, 15 minutes after its last request.
+- **Logs:** a request is logged by its route, not its path, so the logs don't say which secret was asked for. A public id or transfer id that is already taken is no error to PostgreSQL, which would write it to its own log. Run PostgreSQL with `log_error_verbosity = terse` all the same, so that its log never quotes the values of a row.
 
 ### Endpoints
+
+[`openapi.yaml`](openapi.yaml) describes every request and answer. The tests hold it to the server.
 
 | Method and path | Purpose |
 |---|---|
@@ -34,6 +36,8 @@ The server cannot read what it stores. Keys are derived and used only by the cli
 | `GET /metrics` | Prometheus metrics, optionally behind a bearer token |
 
 The secret, upload and transfer endpoints are rate limited per client address; health, version and metrics are not.
+
+An error answer is `{"error": "…", "code": "…"}`, some with `details`. `error` is for people and may be reworded; `code` is for programs and stays.
 
 ## Running it
 
@@ -70,7 +74,8 @@ Environment variables; see [`.env.example`](.env.example).
 | `METRICS_TOKEN` | bearer token required for `/metrics` | — |
 | `TRUSTED_PROXIES` | IPs or CIDRs of reverse proxies whose `X-Forwarded-For` is trusted for rate limiting | — |
 | `RATE_LIMIT_MULTIPLIER` | raises every rate limit by this whole factor, for test environments only | `1` |
-| `UPLOAD_BUDGET_BYTES_PER_HOUR` | bytes one client address may declare for new uploads per hour and instance, raised by `RATE_LIMIT_MULTIPLIER`; at least `MAX_FILE_SIZE` (0: off) | `4294967296` |
+| `UPLOAD_BUDGET_BYTES` | bytes one client address may declare for new uploads at once, per instance, raised by `RATE_LIMIT_MULTIPLIER`; at least `MAX_FILE_SIZE` (0: off) | `4294967296` (4 GiB) |
+| `UPLOAD_BUDGET_REFILL_BYTES_PER_HOUR` | how many of them it gets back every hour, raised the same way. It bounds what one address can hold in storage: with the defaults about 172 GiB per instance over the seven days a secret can live | `1073741824` (1 GiB) |
 
 Behind a reverse proxy, set `TRUSTED_PROXIES` to the proxy's address so rate limits key on the real client; otherwise forwarded headers are ignored.
 
@@ -126,7 +131,7 @@ Suggested alerts:
 | The cleanup is not forgetting expired secrets | `max(secretli_secrets_overdue) > 0` | 10m |
 | Storage keeps refusing to delete objects | `max(secretli_objects_removal_failed) > 0` | 30m |
 | The cleanup is not abandoning expired uploads | `max(secretli_uploads_stuck) > 0` | 30m |
-| Storage is nearly full | `max(secretli_stored_bytes) / max(secretli_stored_bytes_limit) > 0.8` | |
+| Storage is nearly full | `max(secretli_stored_bytes) / max(secretli_stored_bytes_limit) > 0.7` | |
 | The cleanup fails | `increase(secretli_cleanup_errors_total[30m]) > 0` | |
 
 ## Development

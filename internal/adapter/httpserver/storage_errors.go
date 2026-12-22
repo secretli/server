@@ -21,6 +21,7 @@ func storageFailed(c *echo.Context, msg string, err error) error {
 		c.Response().Header().Set("Retry-After", storageUnavailableRetryAfter)
 		return &apperrors.Error{
 			Type:    apperrors.Unavailable,
+			Code:    apperrors.CodeStorageUnavailable,
 			Message: "storage is unavailable right now; try again shortly",
 			Cause:   fmt.Errorf("%s: %w", msg, err),
 		}

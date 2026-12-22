@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/labstack/echo/v5"
@@ -590,6 +591,48 @@ func TestClientKey(t *testing.T) {
 			t.Errorf("clientKey(%q) = %q, want %q", ip, got, want)
 		}
 	}
+}
+
+// The rate limits remember a client for a few minutes after its last request,
+// and forget it then without waiting for another one.
+func TestRateLimitForgetsOnAQuietSite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &forgetfulStore{config: middleware.RateLimiterMemoryStoreConfig{
+			Rate: 1.0 / 3600, Burst: 1, ExpiresIn: rateLimitMemory,
+		}}
+		allow := func() bool {
+			ok, err := s.Allow("198.51.100.7")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return ok
+		}
+		remembers := func() bool {
+			synctest.Wait()
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.store != nil
+		}
+		if !allow() || allow() {
+			t.Fatal("want one request allowed and the next refused")
+		}
+		time.Sleep(2 * time.Minute)
+		if allow() {
+			t.Error("allowed again after two minutes")
+		}
+		time.Sleep(2 * time.Minute) // four after the first, two after the last
+		if !remembers() {
+			t.Error("forgot a client two minutes after its last request")
+		}
+		time.Sleep(time.Minute + time.Second)
+		if remembers() {
+			t.Error("still remembers a client three minutes after its last request")
+		}
+		if !allow() {
+			t.Error("a forgotten client was refused")
+		}
+		time.Sleep(rateLimitMemory + time.Second) // the timer ends before the test
+	})
 }
 
 // IPv6 addresses in one /64 share an allowance; the next /64 has its own.

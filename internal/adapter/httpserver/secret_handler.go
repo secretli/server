@@ -25,8 +25,19 @@ const (
 	HeaderMetadataToken = "X-Metadata-Token" //nolint:gosec // a header name, not a credential
 	HeaderBlobToken     = "X-Blob-Token"     //nolint:gosec // a header name, not a credential
 	HeaderDeletionToken = "X-Deletion-Token" //nolint:gosec // a header name, not a credential
+	HeaderSessionToken  = "X-Session-Token"  //nolint:gosec // a header name, not a credential
 
+	// HeaderSessionExpiresAt tells with every range when the session ends
+	// unless it reads on.
+	HeaderSessionExpiresAt = "X-Session-Expires-At"
+
+	// retrievalSessionTTL is how long a session stays open after its last
+	// sign of life: its start, a range request, or a range still being read.
 	retrievalSessionTTL = 15 * time.Minute
+	// retrievalSessionRenewal is how often a range that takes long keeps its
+	// session open while bytes flow. A range may take longer than a session
+	// lasts, up to the gateway's 30 minutes, and the next one needs it.
+	retrievalSessionRenewal = 5 * time.Minute
 	// objectCheckTimeout bounds the storage check before a one-time secret
 	// closes, which runs while the secret's row is locked.
 	objectCheckTimeout = 10 * time.Second
@@ -42,10 +53,12 @@ const (
 type SecretHandler struct {
 	repo      domain.SecretRepo
 	fileStore domain.FileStore
+	// renewEvery is retrievalSessionRenewal; tests shorten it.
+	renewEvery time.Duration
 }
 
 func NewSecretHandler(repo domain.SecretRepo, fileStore domain.FileStore) *SecretHandler {
-	return &SecretHandler{repo: repo, fileStore: fileStore}
+	return &SecretHandler{repo: repo, fileStore: fileStore, renewEvery: retrievalSessionRenewal}
 }
 
 func (h *SecretHandler) StartRetrievalSession(c *echo.Context) error {
@@ -75,37 +88,40 @@ func (h *SecretHandler) StartRetrievalSession(c *echo.Context) error {
 		deletionTokenHash = crypto.TokenHash(deletionToken)
 	}
 
-	sessionToken, err := newRetrievalSessionToken()
+	sessionToken, err := retrievalSessionToken(c.Request().Header.Get(HeaderSessionToken))
 	if err != nil {
-		return apperrors.InternalError("failed to create retrieval session", err)
+		return err
 	}
 	now := time.Now()
-	sessionExpiresAt := now.Add(retrievalSessionTTL)
 
-	secret, err := h.repo.StartRetrievalSession(
+	session, err := h.repo.StartRetrievalSession(
 		c.Request().Context(),
 		publicID,
 		crypto.TokenHash(token),
 		deletionTokenHash,
 		crypto.TokenHash(sessionToken),
-		sessionExpiresAt,
+		now.Add(retrievalSessionTTL),
 		now,
 		h.checkObject(c.Request().Context()),
 	)
 	if errors.Is(err, domain.ErrNotFound) {
-		return apperrors.NotFoundError("secret not found")
+		return apperrors.NotFoundError("secret not found").WithCode(apperrors.CodeSecretNotFound)
+	}
+	if errors.Is(err, domain.ErrConflict) {
+		return apperrors.ConflictError("session token already used; choose another").WithCode(apperrors.CodeSessionTokenTaken)
 	}
 	// How many more wrong passwords the secret takes before it is deleted,
 	// so that a client can say so.
 	if wrong, ok := errors.AsType[*domain.WrongBlobTokenError](err); ok {
 		return &apperrors.Error{
 			Type:    apperrors.Forbidden,
+			Code:    apperrors.CodeWrongBlobToken,
 			Message: "invalid blob token",
 			Context: map[string]any{"attempts_left": wrong.AttemptsLeft},
 		}
 	}
 	if errors.Is(err, domain.ErrForbidden) {
-		return apperrors.ForbiddenError("invalid blob token")
+		return apperrors.ForbiddenError("invalid blob token").WithCode(apperrors.CodeWrongBlobToken)
 	}
 	if err != nil {
 		return storageFailed(c, "failed to start retrieval session", err)
@@ -113,9 +129,9 @@ func (h *SecretHandler) StartRetrievalSession(c *echo.Context) error {
 
 	return c.JSON(http.StatusCreated, map[string]any{
 		"session_token":   sessionToken,
-		"blob_size":       secret.BlobSize,
-		"expires_at":      sessionExpiresAt.UTC().Format(time.RFC3339),
-		"burn_after_read": secret.BurnAfterRead,
+		"blob_size":       session.Secret.BlobSize,
+		"expires_at":      session.ExpiresAt.UTC().Format(time.RFC3339),
+		"burn_after_read": session.Secret.BurnAfterRead,
 	})
 }
 
@@ -136,18 +152,15 @@ func (h *SecretHandler) RetrieveSecretRange(c *echo.Context) error {
 		return apperrors.BadRequestError("malformed Authorization header")
 	}
 
-	secret, err := h.repo.GetByRetrievalSession(
-		c.Request().Context(),
-		publicID,
-		crypto.TokenHash(sessionToken),
-		time.Now(),
-	)
+	sessionTokenHash := crypto.TokenHash(sessionToken)
+	session, err := h.useSession(c.Request().Context(), publicID, sessionTokenHash)
 	if errors.Is(err, domain.ErrForbidden) {
-		return apperrors.ForbiddenError("invalid retrieval session")
+		return apperrors.ForbiddenError("invalid retrieval session").WithCode(apperrors.CodeSessionEnded)
 	}
 	if err != nil {
 		return apperrors.InternalError("failed to validate retrieval session", err)
 	}
+	secret := session.Secret
 
 	start, end, err := parseBoundedRange(c.Request().Header.Get("Range"), secret.BlobSize)
 	if errors.Is(err, errRangeOutOfBounds) {
@@ -171,9 +184,15 @@ func (h *SecretHandler) RetrieveSecretRange(c *echo.Context) error {
 	resp.Header().Set("Content-Type", "application/octet-stream")
 	resp.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
 	resp.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, secret.BlobSize))
+	resp.Header().Set(HeaderSessionExpiresAt, session.ExpiresAt.UTC().Format(time.RFC3339))
 	resp.WriteHeader(http.StatusPartialContent)
 
-	if _, err := io.Copy(resp, obj); err != nil {
+	body := &renewingReader{Reader: obj, every: h.renewEvery, last: time.Now(), renew: func() {
+		if _, err := h.useSession(ctx, publicID, sessionTokenHash); err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "failed to keep a retrieval session open", "error", err)
+		}
+	}}
+	if _, err := io.Copy(resp, body); err != nil {
 		slog.ErrorContext(ctx, "failed to stream blob range to client", "error", err)
 		return nil
 	}
@@ -215,7 +234,7 @@ func (h *SecretHandler) DeleteSecret(c *echo.Context) error {
 	}
 
 	if !crypto.TokensEqual(crypto.TokenHash(deletionToken), secret.DeletionTokenHash) {
-		return apperrors.ForbiddenError("invalid deletion token")
+		return apperrors.ForbiddenError("invalid deletion token").WithCode(apperrors.CodeWrongDeletionToken)
 	}
 
 	// Deleting removes the secret at once and dooms its object: from now on
@@ -251,7 +270,7 @@ func (h *SecretHandler) authenticateMetadata(c *echo.Context) (*domain.Secret, e
 
 	secret, err := h.repo.GetSecret(r.Context(), publicID)
 	if errors.Is(err, domain.ErrNotFound) {
-		return nil, apperrors.NotFoundError("secret not found")
+		return nil, apperrors.NotFoundError("secret not found").WithCode(apperrors.CodeSecretNotFound)
 	}
 	if err != nil {
 		return nil, apperrors.InternalError("failed to get secret", err)
@@ -261,10 +280,10 @@ func (h *SecretHandler) authenticateMetadata(c *echo.Context) (*domain.Secret, e
 	// secret whose last download is still running: there is nothing to tell,
 	// the same as for a secret that was deleted or never existed.
 	if !secret.Readable(now) {
-		return nil, apperrors.NotFoundError("secret not found")
+		return nil, apperrors.NotFoundError("secret not found").WithCode(apperrors.CodeSecretNotFound)
 	}
 	if !crypto.TokensEqual(tokenHash, secret.MetadataTokenHash) {
-		return nil, apperrors.ForbiddenError("invalid token")
+		return nil, apperrors.ForbiddenError("invalid token").WithCode(apperrors.CodeWrongMetadataToken)
 	}
 	return secret, nil
 }
@@ -287,6 +306,46 @@ func parseExpiration(s string) (time.Duration, error) {
 		return 0, errors.New("invalid expiration: must be one of 5m, 10m, 15m, 1h, 4h, 12h, 1d, 3d, 7d")
 	}
 	return d, nil
+}
+
+// useSession finds a running session and keeps it open for another
+// retrievalSessionTTL.
+func (h *SecretHandler) useSession(ctx context.Context, publicID, sessionTokenHash string) (*domain.RetrievalSession, error) {
+	now := time.Now()
+	return h.repo.UseRetrievalSession(ctx, publicID, sessionTokenHash, now.Add(retrievalSessionTTL), now)
+}
+
+// renewingReader calls renew while it is read from, at most once per every.
+type renewingReader struct {
+	io.Reader
+	every time.Duration
+	last  time.Time
+	renew func()
+}
+
+func (r *renewingReader) Read(p []byte) (int, error) {
+	if now := time.Now(); now.Sub(r.last) >= r.every {
+		r.last = now
+		r.renew()
+	}
+	return r.Reader.Read(p)
+}
+
+// retrievalSessionToken is the token of the session to start: the one the
+// client chose, so that it can repeat the request after losing the answer,
+// or a new one.
+func retrievalSessionToken(chosen string) (string, error) {
+	if chosen != "" {
+		if !domain.ValidToken(chosen) {
+			return "", apperrors.BadRequestError("malformed " + HeaderSessionToken + " header")
+		}
+		return chosen, nil
+	}
+	token, err := newRetrievalSessionToken()
+	if err != nil {
+		return "", apperrors.InternalError("failed to create retrieval session", err)
+	}
+	return token, nil
 }
 
 func newRetrievalSessionToken() (string, error) {

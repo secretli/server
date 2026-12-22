@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/labstack/echo/v5"
@@ -37,7 +38,7 @@ func httpErrorHandler(c *echo.Context, err error) {
 			} else if httpErr, ok := errors.AsType[*echo.HTTPError](err); ok && httpErr.Message != "" {
 				message = httpErr.Message
 			}
-			_ = c.JSON(status, apperrors.ErrorResponse{Error: message})
+			_ = c.JSON(status, apperrors.ErrorResponse{Error: message, Code: codeOfStatus(status)})
 			return
 		}
 	}
@@ -49,6 +50,26 @@ func httpErrorHandler(c *echo.Context, err error) {
 	}
 
 	_ = c.JSON(appErr.HTTPStatus(), appErr.ToResponse())
+}
+
+// codeOfStatus is the code of an error Echo raised itself.
+func codeOfStatus(status int) apperrors.Code {
+	switch status {
+	case http.StatusForbidden:
+		return apperrors.CodeForbidden
+	case http.StatusNotFound:
+		return apperrors.CodeNotFound
+	case http.StatusMethodNotAllowed:
+		return apperrors.CodeMethodNotAllowed
+	case http.StatusRequestEntityTooLarge:
+		return apperrors.CodeBodyTooLarge
+	case http.StatusServiceUnavailable:
+		return apperrors.CodeUnavailable
+	}
+	if status >= http.StatusInternalServerError {
+		return apperrors.CodeInternal
+	}
+	return apperrors.CodeBadRequest
 }
 
 func parseOrigins(origins string) []string {
@@ -168,8 +189,8 @@ func corsMiddleware(origins []string) (echo.MiddlewareFunc, error) {
 	return middleware.CORSConfig{
 		AllowOrigins:     origins,
 		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions},
-		AllowHeaders:     []string{"Content-Type", echo.HeaderAuthorization, echo.HeaderXRequestID, "Range", HeaderMetadataToken, HeaderBlobToken, HeaderDeletionToken, HeaderPartOffset, HeaderPartSize, HeaderPartSHA256},
-		ExposeHeaders:    []string{echo.HeaderXRequestID, "Accept-Ranges", "Content-Range", "Content-Length"},
+		AllowHeaders:     []string{"Content-Type", echo.HeaderAuthorization, echo.HeaderXRequestID, "Range", HeaderMetadataToken, HeaderBlobToken, HeaderDeletionToken, HeaderSessionToken, HeaderPartOffset, HeaderPartSize, HeaderPartSHA256},
+		ExposeHeaders:    []string{echo.HeaderXRequestID, "Accept-Ranges", "Content-Range", "Content-Length", HeaderSessionExpiresAt},
 		AllowCredentials: true,
 		MaxAge:           86400,
 	}.ToMiddleware()
@@ -241,33 +262,63 @@ func (a *App) limited(limit int, window time.Duration) echo.MiddlewareFunc {
 	return rateLimiter(limit*max(a.cfg.RateLimitMultiplier, 1), window)
 }
 
-// allowOnlyStore exposes only Allow of the store it wraps. Echo's memory store
-// also offers AllowContext, which the middleware prefers and which adds
-// X-RateLimit-Limit and X-RateLimit-Remaining to every limited response;
-// the API has never sent those.
-type allowOnlyStore struct {
-	store middleware.RateLimiterStore
+// rateLimitMemory is how long the rate limits remember a client that sends
+// nothing more.
+const rateLimitMemory = 3 * time.Minute
+
+// forgetfulStore is Echo's memory store, dropped as a whole once nobody has
+// asked for rateLimitMemory. Echo's forgets old clients only while it handles
+// another request, so on a quiet site it would keep the last ones' addresses
+// for as long as nobody comes.
+//
+// It has only Allow. Echo's store also offers AllowContext, which the
+// middleware prefers and which adds X-RateLimit-Limit and
+// X-RateLimit-Remaining to every limited response; the API has never sent
+// those.
+type forgetfulStore struct {
+	config middleware.RateLimiterMemoryStoreConfig
+
+	mu    sync.Mutex
+	store middleware.RateLimiterStore // nil while there is nothing to remember
+	last  time.Time
 }
 
-func (s allowOnlyStore) Allow(identifier string) (bool, error) {
+func (s *forgetfulStore) Allow(identifier string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.store == nil {
+		s.store = middleware.NewRateLimiterMemoryStoreWithConfig(s.config)
+		time.AfterFunc(s.config.ExpiresIn, s.forget)
+	}
+	s.last = time.Now()
 	return s.store.Allow(identifier)
+}
+
+// forget drops the store if it has been quiet for long enough, and otherwise
+// looks again when it could be.
+func (s *forgetfulStore) forget() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if left := s.config.ExpiresIn - time.Since(s.last); left > 0 {
+		time.AfterFunc(left, s.forget)
+		return
+	}
+	s.store = nil
 }
 
 func rateLimiter(limit int, window time.Duration) echo.MiddlewareFunc {
 	return middleware.RateLimiterWithConfig(middleware.RateLimiterConfig{
-		Store: allowOnlyStore{store: middleware.NewRateLimiterMemoryStoreWithConfig(
-			middleware.RateLimiterMemoryStoreConfig{
-				Rate:      float64(limit) / window.Seconds(),
-				Burst:     limit,
-				ExpiresIn: 3 * time.Minute,
-			},
-		)},
+		Store: &forgetfulStore{config: middleware.RateLimiterMemoryStoreConfig{
+			Rate:      float64(limit) / window.Seconds(),
+			Burst:     limit,
+			ExpiresIn: rateLimitMemory,
+		}},
 		IdentifierExtractor: func(c *echo.Context) (string, error) {
 			return clientKey(c.RealIP()), nil
 		},
 		DenyHandler: func(c *echo.Context, identifier string, err error) error {
 			c.Response().Header().Set("Retry-After", "60")
-			return c.JSON(http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+			return c.JSON(http.StatusTooManyRequests, apperrors.ErrorResponse{Error: "rate limit exceeded", Code: apperrors.CodeRateLimited})
 		},
 	})
 }

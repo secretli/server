@@ -36,15 +36,15 @@ func (r *SecretRepo) StartUpload(ctx context.Context, secret *domain.Secret, upl
 	// The id is taken first. It stays taken until the secret's expiry, also
 	// once the secret was opened or deleted, so a link cannot be reused for
 	// other content; the primary key decides, whatever runs concurrently.
-	err = qtx.RegisterPublicID(ctx, dbsqlc.RegisterPublicIDParams{
+	registered, err := qtx.RegisterPublicID(ctx, dbsqlc.RegisterPublicIDParams{
 		PublicID:  secret.PublicID,
 		ExpiresAt: timestamptz(secret.ExpiresAt),
 	})
-	if err != nil && isDuplicateKeyError(err) {
-		return domain.ErrDuplicate
-	}
 	if err != nil {
 		return fmt.Errorf("register public id: %w", err)
+	}
+	if registered == 0 {
+		return domain.ErrDuplicate
 	}
 	// The object is known before anything is written under its key.
 	if err := qtx.CreateObject(ctx, secret.StorageKey); err != nil {

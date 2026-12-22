@@ -72,7 +72,7 @@ func (r *SecretRepo) GetSecret(ctx context.Context, publicID string) (*domain.Se
 	return secretFromRow(row), nil
 }
 
-func (r *SecretRepo) StartRetrievalSession(ctx context.Context, publicID, blobTokenHash, deletionTokenHash, sessionTokenHash string, expiresAt, now time.Time, checkObject func(storageKey string) error) (*domain.Secret, error) {
+func (r *SecretRepo) StartRetrievalSession(ctx context.Context, publicID, blobTokenHash, deletionTokenHash, sessionTokenHash string, openUntil, now time.Time, checkObject func(storageKey string) error) (*domain.RetrievalSession, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
@@ -84,11 +84,26 @@ func (r *SecretRepo) StartRetrievalSession(ctx context.Context, publicID, blobTo
 		PublicID: publicID,
 		NowAt:    timestamptz(now),
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, domain.ErrNotFound
-	}
-	if err != nil {
+	readable := !errors.Is(err, pgx.ErrNoRows)
+	if readable && err != nil {
 		return nil, fmt.Errorf("query secret for retrieval session: %w", err)
+	}
+
+	// The same session again: the client lost the answer that opened it. Asked
+	// after the secret's row, whose lock a first call still under way holds,
+	// so that a repeat sees what it did.
+	session, err := useRetrievalSession(ctx, qtx, publicID, sessionTokenHash, openUntil, now)
+	if err == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("commit repeated retrieval session: %w", err)
+		}
+		return session, nil
+	}
+	if !errors.Is(err, domain.ErrForbidden) {
+		return nil, err
+	}
+	if !readable {
+		return nil, domain.ErrNotFound
 	}
 	secret := secretFromRow(row)
 
@@ -119,18 +134,26 @@ func (r *SecretRepo) StartRetrievalSession(ctx context.Context, publicID, blobTo
 		secret.Opened = true
 	}
 
-	if err := qtx.CreateRetrievalSession(ctx, dbsqlc.CreateRetrievalSessionParams{
+	expiresAt := openUntil
+	if secret.ExpiresAt.Before(expiresAt) {
+		expiresAt = secret.ExpiresAt
+	}
+	created, err := qtx.CreateRetrievalSession(ctx, dbsqlc.CreateRetrievalSessionParams{
 		SessionTokenHash: sessionTokenHash,
 		PublicID:         publicID,
 		ExpiresAt:        timestamptz(expiresAt),
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("insert retrieval session: %w", err)
+	}
+	if created == 0 {
+		return nil, domain.ErrConflict
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit retrieval session: %w", err)
 	}
-	return secret, nil
+	return &domain.RetrievalSession{Secret: secret, ExpiresAt: expiresAt}, nil
 }
 
 // countWrongBlobToken counts a wrong blob token against the locked secret,
@@ -154,10 +177,15 @@ func countWrongBlobToken(ctx context.Context, tx pgx.Tx, qtx *dbsqlc.Queries, pu
 	return &domain.WrongBlobTokenError{AttemptsLeft: left}
 }
 
-func (r *SecretRepo) GetByRetrievalSession(ctx context.Context, publicID, sessionTokenHash string, now time.Time) (*domain.Secret, error) {
-	row, err := r.q.GetDownloadableSecret(ctx, dbsqlc.GetDownloadableSecretParams{
+func (r *SecretRepo) UseRetrievalSession(ctx context.Context, publicID, sessionTokenHash string, openUntil, now time.Time) (*domain.RetrievalSession, error) {
+	return useRetrievalSession(ctx, r.q, publicID, sessionTokenHash, openUntil, now)
+}
+
+func useRetrievalSession(ctx context.Context, q *dbsqlc.Queries, publicID, sessionTokenHash string, openUntil, now time.Time) (*domain.RetrievalSession, error) {
+	row, err := q.UseRetrievalSession(ctx, dbsqlc.UseRetrievalSessionParams{
 		SessionTokenHash: sessionTokenHash,
 		PublicID:         publicID,
+		OpenUntil:        timestamptz(openUntil),
 		NowAt:            timestamptz(now),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -166,7 +194,7 @@ func (r *SecretRepo) GetByRetrievalSession(ctx context.Context, publicID, sessio
 	if err != nil {
 		return nil, fmt.Errorf("query retrieval session: %w", err)
 	}
-	return secretFromRow(row), nil
+	return &domain.RetrievalSession{Secret: secretFromRow(row.Secret), ExpiresAt: row.SessionExpiresAt.Time}, nil
 }
 
 func (r *SecretRepo) Delete(ctx context.Context, publicID string, now time.Time) error {

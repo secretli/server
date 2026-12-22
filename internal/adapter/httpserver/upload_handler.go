@@ -107,7 +107,7 @@ func (h *UploadHandler) CreateUploadSession(c *echo.Context) error {
 		return apperrors.BadRequestError("blob_size must be positive")
 	}
 	if req.BlobSize > h.maxFileSize {
-		return apperrors.BadRequestError("file exceeds maximum size limit")
+		return apperrors.BadRequestError("file exceeds maximum size limit").WithCode(apperrors.CodeFileTooLarge)
 	}
 
 	duration, err := parseExpiration(req.Expiration)
@@ -120,8 +120,9 @@ func (h *UploadHandler) CreateUploadSession(c *echo.Context) error {
 	release, wait, ok := h.budget.reserve(clientKey(c.RealIP()), req.BlobSize)
 	if !ok {
 		c.Response().Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(wait)))
-		return c.JSON(http.StatusTooManyRequests, map[string]string{
-			"error": "too much uploaded from this address for now; try again later",
+		return c.JSON(http.StatusTooManyRequests, apperrors.ErrorResponse{
+			Error: "too much uploaded from this address for now; try again later",
+			Code:  apperrors.CodeUploadBudgetSpent,
 		})
 	}
 	created := false
@@ -175,13 +176,13 @@ func (h *UploadHandler) CreateUploadSession(c *echo.Context) error {
 	// can be lost track of.
 	if err := h.repo.StartUpload(ctx, secret, upload); err != nil {
 		if errors.Is(err, domain.ErrDuplicate) {
-			return apperrors.ConflictError("secret with this public_id already exists")
+			return apperrors.ConflictError("secret with this public_id already exists").WithCode(apperrors.CodePublicIDTaken)
 		}
 		if errors.Is(err, domain.ErrStorageFull) {
 			// Room comes back as secrets expire; clients cap how long they
 			// wait before retrying.
 			c.Response().Header().Set("Retry-After", storageFullRetryAfter)
-			return apperrors.UnavailableError("the server has no room for more secrets right now; try again later")
+			return apperrors.UnavailableError("the server has no room for more secrets right now; try again later").WithCode(apperrors.CodeStorageFull)
 		}
 		return apperrors.InternalError("failed to create upload session", err)
 	}
@@ -253,7 +254,7 @@ func (h *UploadHandler) UploadPart(c *echo.Context) error {
 		if existing.Offset == offset && existing.Size == size && existing.SHA256 == partSHA256 {
 			return c.JSON(http.StatusOK, uploadPartResponse(existing))
 		}
-		return apperrors.ConflictError("part already uploaded with different content")
+		return apperrors.ConflictError("part already uploaded with different content").WithCode(apperrors.CodePartDiffers)
 	}
 
 	if h.slots != nil {
@@ -292,7 +293,7 @@ func (h *UploadHandler) UploadPart(c *echo.Context) error {
 		ETag:       etag,
 	})
 	if errors.Is(err, domain.ErrConflict) {
-		return apperrors.ConflictError("part already uploaded with different content")
+		return apperrors.ConflictError("part already uploaded with different content").WithCode(apperrors.CodePartDiffers)
 	}
 	if err != nil {
 		return apperrors.InternalError("failed to record uploaded part", err)
@@ -319,7 +320,10 @@ func (h *UploadHandler) CompleteUploadSession(c *echo.Context) error {
 			return ctx.Err()
 		}
 		c.Response().Header().Set("Retry-After", "5")
-		return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "the server is busy completing other uploads; try again shortly"})
+		return c.JSON(http.StatusServiceUnavailable, apperrors.ErrorResponse{
+			Error: "the server is busy completing other uploads; try again shortly",
+			Code:  apperrors.CodeServerBusy,
+		})
 	}
 	// stored records that storage assembled the object, so a later failure
 	// leaves an object that no live secret references.
@@ -328,7 +332,7 @@ func (h *UploadHandler) CompleteUploadSession(c *echo.Context) error {
 		// The session's own expiry bounds an upload. The secret's provisional
 		// expiry does not: completing gives the secret its lifetime from now.
 		if time.Now().After(locked.ExpiresAt) {
-			return apperrors.ConflictError("upload session has expired")
+			return apperrors.ConflictError("upload session has expired").WithCode(apperrors.CodeUploadOver)
 		}
 		completedParts, err := validateUploadParts(locked, parts)
 		if err != nil {
@@ -352,7 +356,7 @@ func (h *UploadHandler) CompleteUploadSession(c *echo.Context) error {
 	// The expiry completing gave the secret, or for a repeat the one it got
 	// then. Only a repeat long after the secret expired finds it gone.
 	if completed.SecretExpiresAt.IsZero() {
-		return apperrors.ConflictError("upload session already completed")
+		return apperrors.ConflictError("upload session already completed").WithCode(apperrors.CodeUploadOver)
 	}
 
 	return c.JSON(http.StatusCreated, map[string]string{
@@ -370,9 +374,9 @@ func (h *UploadHandler) completeUploadFailed(c *echo.Context, upload *domain.Upl
 
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
-		return apperrors.NotFoundError("upload session not found")
+		return apperrors.NotFoundError("upload session not found").WithCode(apperrors.CodeUploadNotFound)
 	case errors.Is(err, domain.ErrConflict):
-		return apperrors.ConflictError("upload session is not pending")
+		return apperrors.ConflictError("upload session is not pending").WithCode(apperrors.CodeUploadOver)
 	case errors.Is(err, domain.ErrInvalidParts):
 		// Recorded parts no longer match storage (for example a concurrent
 		// re-upload of the same part number with different content). Forget
@@ -380,10 +384,10 @@ func (h *UploadHandler) completeUploadFailed(c *echo.Context, upload *domain.Upl
 		if clearErr := h.repo.ClearUploadParts(ctx, upload.SessionID); clearErr != nil {
 			return apperrors.InternalError("failed to reset upload parts", clearErr)
 		}
-		return apperrors.ConflictError("uploaded parts were rejected by storage; upload the parts again")
+		return apperrors.ConflictError("uploaded parts were rejected by storage; upload the parts again").WithCode(apperrors.CodePartsRejected)
 	case errors.Is(err, domain.ErrUploadNotFound):
 		h.abandon(ctx, upload.SessionID)
-		return apperrors.ConflictError("upload session is no longer valid; start a new upload")
+		return apperrors.ConflictError("upload session is no longer valid; start a new upload").WithCode(apperrors.CodeUploadOver)
 	}
 	if appErr, ok := errors.AsType[*apperrors.Error](err); ok {
 		return appErr
@@ -411,10 +415,10 @@ func (h *UploadHandler) AbortUploadSession(c *echo.Context) error {
 	// cleanup removes within a cycle.
 	err = h.repo.AbortUpload(c.Request().Context(), upload.SessionID, time.Now())
 	if errors.Is(err, domain.ErrConflict) {
-		return apperrors.ConflictError("upload session already completed")
+		return apperrors.ConflictError("upload session already completed").WithCode(apperrors.CodeUploadOver)
 	}
 	if errors.Is(err, domain.ErrNotFound) {
-		return apperrors.NotFoundError("upload session not found")
+		return apperrors.NotFoundError("upload session not found").WithCode(apperrors.CodeUploadNotFound)
 	}
 	if err != nil {
 		return apperrors.InternalError("failed to abort upload session", err)
@@ -441,13 +445,13 @@ func (h *UploadHandler) authenticateUploadSession(c *echo.Context) (*domain.Uplo
 
 	upload, parts, err := h.repo.GetUpload(c.Request().Context(), sessionID)
 	if errors.Is(err, domain.ErrNotFound) {
-		return nil, nil, "", apperrors.NotFoundError("upload session not found")
+		return nil, nil, "", apperrors.NotFoundError("upload session not found").WithCode(apperrors.CodeUploadNotFound)
 	}
 	if err != nil {
 		return nil, nil, "", apperrors.InternalError("failed to get upload session", err)
 	}
 	if !tokencrypto.TokensEqual(tokencrypto.TokenHash(uploadToken), upload.UploadTokenHash) {
-		return nil, nil, "", apperrors.ForbiddenError("invalid upload token")
+		return nil, nil, "", apperrors.ForbiddenError("invalid upload token").WithCode(apperrors.CodeWrongUploadToken)
 	}
 	return upload, parts, uploadToken, nil
 }
@@ -494,10 +498,10 @@ func uploadPartResponse(part domain.UploadPart) map[string]any {
 func validatePendingUpload(upload *domain.Upload) error {
 	// Without a recorded multipart upload the start failed half-way.
 	if upload.State != domain.UploadUploading || upload.S3UploadID == "" {
-		return apperrors.ConflictError("upload session is not pending")
+		return apperrors.ConflictError("upload session is not pending").WithCode(apperrors.CodeUploadOver)
 	}
 	if time.Now().After(upload.ExpiresAt) {
-		return apperrors.ConflictError("upload session has expired")
+		return apperrors.ConflictError("upload session has expired").WithCode(apperrors.CodeUploadOver)
 	}
 	return nil
 }

@@ -2,6 +2,8 @@
 // alone: uploads, metadata, retrieval, gone secrets, deletion and the
 // short-code relay, against the real database and object store.
 //
+// Every answer is also held to openapi.yaml.
+//
 // It needs no client and no format library. The server never decrypts
 // anything, so random bytes stand in for ciphertext and random tokens for
 // the ones a client would derive; only the metadata envelope has to have
@@ -28,8 +30,11 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/secretli/server/internal/apispec"
 )
 
 type api struct {
@@ -88,8 +93,20 @@ func (a api) do(method, path string, header map[string]string, body []byte) repl
 	if err != nil {
 		a.t.Fatalf("%s %s: read body: %v", method, path, err)
 	}
+	if err := spec().Check(method, path, resp.StatusCode, resp.Header, data); err != nil {
+		a.t.Errorf("%s %s does not answer as openapi.yaml says: %v", method, path, err)
+	}
 	return reply{status: resp.StatusCode, header: resp.Header, body: data}
 }
+
+// spec is the API description, which every answer is checked against.
+var spec = sync.OnceValue(func() *apispec.Spec {
+	spec, err := apispec.Load("../openapi.yaml")
+	if err != nil {
+		panic(err)
+	}
+	return spec
+})
 
 func (a api) post(path string, header map[string]string, payload any) reply {
 	a.t.Helper()
@@ -310,6 +327,18 @@ type retrievalSession struct {
 	SessionToken  string `json:"session_token"`
 	BlobSize      int64  `json:"blob_size"`
 	BurnAfterRead bool   `json:"burn_after_read"`
+	// ExpiresAt is when the session ends unless it reads on.
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// startRetrievalAs opens a secret as the session the client chose, so that
+// it can be asked for again.
+func (a api) startRetrievalAs(s secret, sessionToken string) reply {
+	a.t.Helper()
+	return a.do(http.MethodPost, "/api/v1/secrets/"+s.publicID+"/retrieval-session", map[string]string{
+		"X-Blob-Token":    s.blobToken,
+		"X-Session-Token": sessionToken,
+	}, nil)
 }
 
 func (a api) startRetrieval(s secret, blobToken, deletionToken string) reply {

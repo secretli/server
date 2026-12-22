@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const createRetrievalSession = `-- name: CreateRetrievalSession :exec
+const createRetrievalSession = `-- name: CreateRetrievalSession :execrows
 INSERT INTO retrieval_sessions (
     session_token_hash,
     public_id,
@@ -20,6 +20,7 @@ INSERT INTO retrieval_sessions (
 VALUES (
     $1, $2, $3
 )
+ON CONFLICT (session_token_hash) DO NOTHING
 `
 
 type CreateRetrievalSessionParams struct {
@@ -28,9 +29,14 @@ type CreateRetrievalSessionParams struct {
 	ExpiresAt        pgtype.Timestamptz
 }
 
-func (q *Queries) CreateRetrievalSession(ctx context.Context, arg CreateRetrievalSessionParams) error {
-	_, err := q.db.Exec(ctx, createRetrievalSession, arg.SessionTokenHash, arg.PublicID, arg.ExpiresAt)
-	return err
+// A session's token may come from the client. One that is taken, by another
+// secret's session or by one that has ended, opens nothing.
+func (q *Queries) CreateRetrievalSession(ctx context.Context, arg CreateRetrievalSessionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createRetrievalSession, arg.SessionTokenHash, arg.PublicID, arg.ExpiresAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteExpiredRetrievalSessions = `-- name: DeleteExpiredRetrievalSessions :execrows
@@ -46,42 +52,58 @@ func (q *Queries) DeleteExpiredRetrievalSessions(ctx context.Context, nowAt pgty
 	return result.RowsAffected(), nil
 }
 
-const getDownloadableSecret = `-- name: GetDownloadableSecret :one
-SELECT s.public_id, s.state, s.storage_key, s.metadata_token_hash, s.blob_token_hash, s.deletion_token_hash, s.encrypted_meta, s.blob_size, s.burn_after_read, s.expires_at, s.created_at, s.opened, s.wrong_blob_tokens
-FROM retrieval_sessions AS rs
-JOIN secrets AS s ON s.public_id = rs.public_id
-WHERE rs.session_token_hash = $1
-  AND rs.public_id = $2
-  AND rs.expires_at > $3
-  AND s.expires_at > $3
+const useRetrievalSession = `-- name: UseRetrievalSession :one
+UPDATE retrieval_sessions AS rs
+SET expires_at = LEAST($1::timestamptz, s.expires_at)
+FROM secrets AS s
+WHERE rs.session_token_hash = $2
+  AND rs.public_id = $3
+  AND rs.expires_at > $4
+  AND s.public_id = rs.public_id
+  AND s.expires_at > $4
+RETURNING s.public_id, s.state, s.storage_key, s.metadata_token_hash, s.blob_token_hash, s.deletion_token_hash, s.encrypted_meta, s.blob_size, s.burn_after_read, s.expires_at, s.created_at, s.opened, s.wrong_blob_tokens, rs.expires_at AS session_expires_at
 `
 
-type GetDownloadableSecretParams struct {
+type UseRetrievalSessionParams struct {
+	OpenUntil        pgtype.Timestamptz
 	SessionTokenHash string
 	PublicID         string
 	NowAt            pgtype.Timestamptz
 }
 
-// The secret a valid session may read, live or closing, until it expires.
-// Whatever dooms an object deletes its secret in the same transaction, and
-// the secret's sessions with it, so deleting a secret ends running downloads.
-func (q *Queries) GetDownloadableSecret(ctx context.Context, arg GetDownloadableSecretParams) (Secret, error) {
-	row := q.db.QueryRow(ctx, getDownloadableSecret, arg.SessionTokenHash, arg.PublicID, arg.NowAt)
-	var i Secret
+type UseRetrievalSessionRow struct {
+	Secret           Secret
+	SessionExpiresAt pgtype.Timestamptz
+}
+
+// The secret a valid session may read, live or closing, until it expires,
+// and the session's new end: reading keeps it open, never past the secret's
+// expiry. Whatever dooms an object deletes its secret in the same
+// transaction, and the secret's sessions with it, so deleting a secret ends
+// running downloads.
+func (q *Queries) UseRetrievalSession(ctx context.Context, arg UseRetrievalSessionParams) (UseRetrievalSessionRow, error) {
+	row := q.db.QueryRow(ctx, useRetrievalSession,
+		arg.OpenUntil,
+		arg.SessionTokenHash,
+		arg.PublicID,
+		arg.NowAt,
+	)
+	var i UseRetrievalSessionRow
 	err := row.Scan(
-		&i.PublicID,
-		&i.State,
-		&i.StorageKey,
-		&i.MetadataTokenHash,
-		&i.BlobTokenHash,
-		&i.DeletionTokenHash,
-		&i.EncryptedMeta,
-		&i.BlobSize,
-		&i.BurnAfterRead,
-		&i.ExpiresAt,
-		&i.CreatedAt,
-		&i.Opened,
-		&i.WrongBlobTokens,
+		&i.Secret.PublicID,
+		&i.Secret.State,
+		&i.Secret.StorageKey,
+		&i.Secret.MetadataTokenHash,
+		&i.Secret.BlobTokenHash,
+		&i.Secret.DeletionTokenHash,
+		&i.Secret.EncryptedMeta,
+		&i.Secret.BlobSize,
+		&i.Secret.BurnAfterRead,
+		&i.Secret.ExpiresAt,
+		&i.Secret.CreatedAt,
+		&i.Secret.Opened,
+		&i.Secret.WrongBlobTokens,
+		&i.SessionExpiresAt,
 	)
 	return i, err
 }

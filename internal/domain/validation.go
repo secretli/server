@@ -10,7 +10,7 @@ const (
 	TokenLength           = 43
 	EncryptedMetaMaxBytes = 8192
 
-	metadataV2NonceLength = 24
+	metadataNonceLength = 24
 )
 
 func ValidPublicID(publicID string) bool {
@@ -31,12 +31,15 @@ func ValidEncryptedMeta(envelope string) bool {
 		return false
 	}
 
-	if parts[0] != "v2" {
+	// Version 3 names how a password was turned into a key, inside the
+	// ciphertext; the shape is version 2's, which is accepted until no client
+	// writes it any more.
+	if parts[0] != "v2" && parts[0] != "v3" {
 		return false
 	}
 
 	nonce, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || len(nonce) != metadataV2NonceLength {
+	if err != nil || len(nonce) != metadataNonceLength {
 		return false
 	}
 

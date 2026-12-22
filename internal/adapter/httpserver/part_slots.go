@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v5"
+
+	apperrors "github.com/secretli/server/internal/platform/errors"
 )
 
 const (
@@ -51,7 +53,10 @@ func (s *partSlots) acquire(c *echo.Context, client string) (release func(), ok 
 	if s.taken[client] >= s.perClient {
 		s.mu.Unlock()
 		c.Response().Header().Set("Retry-After", strconv.Itoa(5))
-		_ = c.JSON(http.StatusTooManyRequests, map[string]string{"error": "too many parts at once from this address; try again shortly"})
+		_ = c.JSON(http.StatusTooManyRequests, apperrors.ErrorResponse{
+			Error: "too many parts at once from this address; try again shortly",
+			Code:  apperrors.CodeTooManyParts,
+		})
 		return nil, false
 	}
 	s.taken[client]++
@@ -75,7 +80,10 @@ func (s *partSlots) acquire(c *echo.Context, client string) (release func(), ok 
 	case <-ctx.Done():
 		giveBackClient()
 		c.Response().Header().Set("Retry-After", strconv.Itoa(5))
-		_ = c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "the server is busy with other uploads; try again shortly"})
+		_ = c.JSON(http.StatusServiceUnavailable, apperrors.ErrorResponse{
+			Error: "the server is busy with other uploads; try again shortly",
+			Code:  apperrors.CodeServerBusy,
+		})
 		return nil, false
 	}
 }
