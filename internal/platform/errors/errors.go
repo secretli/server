@@ -19,7 +19,9 @@ const (
 )
 
 type Error struct {
-	Type    ErrorType
+	Type ErrorType
+	// Code is what the client is told, the type's own when empty.
+	Code    Code
 	Message string
 	Cause   error
 	Context map[string]any
@@ -56,12 +58,15 @@ func (e *Error) HTTPStatus() int {
 }
 
 type ErrorResponse struct {
-	Error   string         `json:"error"`
+	// Error is for people to read.
+	Error string `json:"error"`
+	// Code is for programs, and stays as it is.
+	Code    Code           `json:"code"`
 	Details map[string]any `json:"details,omitempty"`
 }
 
 func (e *Error) ToResponse() ErrorResponse {
-	return ErrorResponse{Error: e.Message, Details: e.Context}
+	return ErrorResponse{Error: e.Message, Code: e.code(), Details: e.Context}
 }
 
 func BadRequestError(msg string) *Error {

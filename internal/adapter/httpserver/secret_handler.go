@@ -105,22 +105,23 @@ func (h *SecretHandler) StartRetrievalSession(c *echo.Context) error {
 		h.checkObject(c.Request().Context()),
 	)
 	if errors.Is(err, domain.ErrNotFound) {
-		return apperrors.NotFoundError("secret not found")
+		return apperrors.NotFoundError("secret not found").WithCode(apperrors.CodeSecretNotFound)
 	}
 	if errors.Is(err, domain.ErrConflict) {
-		return apperrors.ConflictError("session token already used; choose another")
+		return apperrors.ConflictError("session token already used; choose another").WithCode(apperrors.CodeSessionTokenTaken)
 	}
 	// How many more wrong passwords the secret takes before it is deleted,
 	// so that a client can say so.
 	if wrong, ok := errors.AsType[*domain.WrongBlobTokenError](err); ok {
 		return &apperrors.Error{
 			Type:    apperrors.Forbidden,
+			Code:    apperrors.CodeWrongBlobToken,
 			Message: "invalid blob token",
 			Context: map[string]any{"attempts_left": wrong.AttemptsLeft},
 		}
 	}
 	if errors.Is(err, domain.ErrForbidden) {
-		return apperrors.ForbiddenError("invalid blob token")
+		return apperrors.ForbiddenError("invalid blob token").WithCode(apperrors.CodeWrongBlobToken)
 	}
 	if err != nil {
 		return storageFailed(c, "failed to start retrieval session", err)
@@ -154,7 +155,7 @@ func (h *SecretHandler) RetrieveSecretRange(c *echo.Context) error {
 	sessionTokenHash := crypto.TokenHash(sessionToken)
 	session, err := h.useSession(c.Request().Context(), publicID, sessionTokenHash)
 	if errors.Is(err, domain.ErrForbidden) {
-		return apperrors.ForbiddenError("invalid retrieval session")
+		return apperrors.ForbiddenError("invalid retrieval session").WithCode(apperrors.CodeSessionEnded)
 	}
 	if err != nil {
 		return apperrors.InternalError("failed to validate retrieval session", err)
@@ -233,7 +234,7 @@ func (h *SecretHandler) DeleteSecret(c *echo.Context) error {
 	}
 
 	if !crypto.TokensEqual(crypto.TokenHash(deletionToken), secret.DeletionTokenHash) {
-		return apperrors.ForbiddenError("invalid deletion token")
+		return apperrors.ForbiddenError("invalid deletion token").WithCode(apperrors.CodeWrongDeletionToken)
 	}
 
 	// Deleting removes the secret at once and dooms its object: from now on
@@ -269,7 +270,7 @@ func (h *SecretHandler) authenticateMetadata(c *echo.Context) (*domain.Secret, e
 
 	secret, err := h.repo.GetSecret(r.Context(), publicID)
 	if errors.Is(err, domain.ErrNotFound) {
-		return nil, apperrors.NotFoundError("secret not found")
+		return nil, apperrors.NotFoundError("secret not found").WithCode(apperrors.CodeSecretNotFound)
 	}
 	if err != nil {
 		return nil, apperrors.InternalError("failed to get secret", err)
@@ -279,10 +280,10 @@ func (h *SecretHandler) authenticateMetadata(c *echo.Context) (*domain.Secret, e
 	// secret whose last download is still running: there is nothing to tell,
 	// the same as for a secret that was deleted or never existed.
 	if !secret.Readable(now) {
-		return nil, apperrors.NotFoundError("secret not found")
+		return nil, apperrors.NotFoundError("secret not found").WithCode(apperrors.CodeSecretNotFound)
 	}
 	if !crypto.TokensEqual(tokenHash, secret.MetadataTokenHash) {
-		return nil, apperrors.ForbiddenError("invalid token")
+		return nil, apperrors.ForbiddenError("invalid token").WithCode(apperrors.CodeWrongMetadataToken)
 	}
 	return secret, nil
 }

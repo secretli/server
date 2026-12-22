@@ -274,7 +274,7 @@ func TestTransferVersionAsTheApplicationReadsIt(t *testing.T) {
 	refused := post("/api/v1/transfers/claim", fmt.Sprintf(`{"nameplate":%d}`, opened.Nameplate))
 	expectRefusedFor(t, "claim without a version", refused, "client_too_old", "too old")
 	if got, want := strings.TrimSpace(refused.Body.String()),
-		`{"error":"this version of secretli is too old to hand over links with a code: update it, then try again","details":{"reason":"client_too_old"}}`; got != want {
+		`{"error":"this version of secretli is too old to hand over links with a code: update it, then try again","code":"client_too_old","details":{"reason":"client_too_old"}}`; got != want {
 		t.Errorf("refusal = %s\nwant      %s", got, want)
 	}
 	claimed := post("/api/v1/transfers/claim", fmt.Sprintf(`{"nameplate":%d,"version":2}`, opened.Nameplate))

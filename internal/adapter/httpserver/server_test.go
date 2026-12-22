@@ -265,7 +265,7 @@ func TestApp_RateLimitedResponsesKeepTheirHeaders(t *testing.T) {
 			if got := rec.Header().Get("Retry-After"); got != "60" {
 				t.Errorf("Retry-After = %q, want 60", got)
 			}
-			if body := strings.TrimSpace(rec.Body.String()); body != `{"error":"rate limit exceeded"}` {
+			if body := strings.TrimSpace(rec.Body.String()); body != `{"error":"rate limit exceeded","code":"rate_limited"}` {
 				t.Errorf("body = %s", body)
 			}
 		} else if got := rec.Header().Get("Retry-After"); got != "" {
@@ -305,9 +305,9 @@ func TestApp_EchoErrorsKeepTheirStatusAndShape(t *testing.T) {
 		status int
 		body   string
 	}{
-		{"unknown route", http.MethodGet, "/api/v1/unknown", http.StatusNotFound, `{"error":"Not Found"}`},
-		{"unknown route under a group", http.MethodGet, "/api/v1/secrets/" + testPublicID("echo errors") + "/unknown", http.StatusNotFound, `{"error":"Not Found"}`},
-		{"wrong method", http.MethodPost, "/api/v1/version", http.StatusMethodNotAllowed, `{"error":"Method Not Allowed"}`},
+		{"unknown route", http.MethodGet, "/api/v1/unknown", http.StatusNotFound, `{"error":"Not Found","code":"not_found"}`},
+		{"unknown route under a group", http.MethodGet, "/api/v1/secrets/" + testPublicID("echo errors") + "/unknown", http.StatusNotFound, `{"error":"Not Found","code":"not_found"}`},
+		{"wrong method", http.MethodPost, "/api/v1/version", http.StatusMethodNotAllowed, `{"error":"Method Not Allowed","code":"method_not_allowed"}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -404,7 +404,7 @@ func TestApp_PanicIsAnInternalServerError(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
 	}
-	if body := strings.TrimSpace(rec.Body.String()); body != `{"error":"internal server error"}` {
+	if body := strings.TrimSpace(rec.Body.String()); body != `{"error":"internal server error","code":"internal"}` {
 		t.Errorf("body = %s", body)
 	}
 	if !strings.Contains(logs.String(), "boom") {

@@ -146,10 +146,10 @@ func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
 	}
 	err = h.repo.CreateTransfer(c.Request().Context(), transfer, maxTransferNameplate, now)
 	if errors.Is(err, domain.ErrConflict) {
-		return apperrors.UnavailableError("too many active transfers, try again shortly")
+		return apperrors.UnavailableError("too many active transfers, try again shortly").WithCode(apperrors.CodeTooManyTransfers)
 	}
 	if errors.Is(err, domain.ErrDuplicate) {
-		return apperrors.ConflictError("transfer_id already used")
+		return apperrors.ConflictError("transfer_id already used").WithCode(apperrors.CodeTransferIDTaken)
 	}
 	if err != nil {
 		return apperrors.InternalError("failed to create transfer", err)
@@ -183,10 +183,10 @@ func (h *TransferHandler) ClaimTransfer(c *echo.Context) error {
 
 	transfer, err := h.repo.ClaimTransfer(c.Request().Context(), req.Nameplate, tokencrypto.TokenHash(receiverToken), time.Now())
 	if errors.Is(err, domain.ErrNotFound) {
-		return apperrors.NotFoundError("no active transfer with this nameplate")
+		return apperrors.NotFoundError("no active transfer with this nameplate").WithCode(apperrors.CodeTransferNotFound)
 	}
 	if errors.Is(err, domain.ErrConflict) {
-		return apperrors.ConflictError("transfer already claimed")
+		return apperrors.ConflictError("transfer already claimed").WithCode(apperrors.CodeTransferClaimed)
 	}
 	if err != nil {
 		return apperrors.InternalError("failed to claim transfer", err)
@@ -337,7 +337,7 @@ func (h *TransferHandler) writeOnce(
 			if same {
 				return c.NoContent(http.StatusNoContent)
 			}
-			return apperrors.ConflictError("already written")
+			return apperrors.ConflictError("already written").WithCode(apperrors.CodeTransferWritten)
 		}
 		now := time.Now()
 		if transfer.Ended(now) {
@@ -352,11 +352,11 @@ func (h *TransferHandler) writeOnce(
 		}
 		if attempt > 0 {
 			// Neither written nor ended: the leg before it is missing.
-			return apperrors.ConflictError("the other side has not written its part yet")
+			return apperrors.ConflictError("the other side has not written its part yet").WithCode(apperrors.CodeTransferNotReady)
 		}
 		transfer, err = h.repo.GetTransfer(ctx, transfer.TransferID)
 		if errors.Is(err, domain.ErrNotFound) {
-			return apperrors.GoneError("transfer has ended", map[string]any{"reason": domain.TransferCloseExpired})
+			return apperrors.GoneError("transfer has ended", map[string]any{"reason": domain.TransferCloseExpired}).WithCode(apperrors.CodeTransferEnded)
 		}
 		if err != nil {
 			return apperrors.InternalError("failed to read transfer", err)
@@ -376,7 +376,7 @@ func (h *TransferHandler) await(ctx context.Context, transferID string, ready fu
 	for {
 		transfer, err := h.repo.GetTransfer(ctx, transferID)
 		if errors.Is(err, domain.ErrNotFound) {
-			return nil, apperrors.GoneError("transfer has ended", map[string]any{"reason": domain.TransferCloseExpired})
+			return nil, apperrors.GoneError("transfer has ended", map[string]any{"reason": domain.TransferCloseExpired}).WithCode(apperrors.CodeTransferEnded)
 		}
 		if err != nil {
 			return nil, apperrors.InternalError("failed to read transfer", err)
@@ -437,7 +437,7 @@ func (h *TransferHandler) authenticate(c *echo.Context, side string) (*domain.Tr
 
 	transfer, err := h.repo.GetTransfer(c.Request().Context(), transferID)
 	if errors.Is(err, domain.ErrNotFound) {
-		return nil, apperrors.NotFoundError("transfer not found")
+		return nil, apperrors.NotFoundError("transfer not found").WithCode(apperrors.CodeTransferNotFound)
 	}
 	if err != nil {
 		return nil, apperrors.InternalError("failed to read transfer", err)
@@ -451,10 +451,10 @@ func (h *TransferHandler) authenticate(c *echo.Context, side string) (*domain.Tr
 	case transfer.Claimed() && tokencrypto.TokensEqual(hash, transfer.ReceiverTokenHash):
 		tokenSide = domain.TransferSideReceiver
 	default:
-		return nil, apperrors.ForbiddenError("invalid transfer token")
+		return nil, apperrors.ForbiddenError("invalid transfer token").WithCode(apperrors.CodeWrongTransferToken)
 	}
 	if side != "" && side != tokenSide {
-		return nil, apperrors.ForbiddenError("only the " + side + " does this")
+		return nil, apperrors.ForbiddenError("only the " + side + " does this").WithCode(apperrors.CodeWrongTransferToken)
 	}
 	return transfer, nil
 }
@@ -473,6 +473,7 @@ func checkTransferVersion(named *int) error {
 	case named == nil || *named == transferVersionOne:
 		return &apperrors.Error{
 			Type:    apperrors.BadRequest,
+			Code:    apperrors.CodeClientTooOld,
 			Message: "this version of secretli is too old to hand over links with a code: update it, then try again",
 			Context: map[string]any{"reason": transferClientTooOld},
 		}
@@ -501,5 +502,5 @@ func transferGone(transfer *domain.Transfer) error {
 	if transfer.ClosedAt == nil || reason == "" {
 		reason = domain.TransferCloseExpired
 	}
-	return apperrors.GoneError("transfer has ended", map[string]any{"reason": reason})
+	return apperrors.GoneError("transfer has ended", map[string]any{"reason": reason}).WithCode(apperrors.CodeTransferEnded)
 }

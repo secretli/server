@@ -37,7 +37,7 @@ func httpErrorHandler(c *echo.Context, err error) {
 			} else if httpErr, ok := errors.AsType[*echo.HTTPError](err); ok && httpErr.Message != "" {
 				message = httpErr.Message
 			}
-			_ = c.JSON(status, apperrors.ErrorResponse{Error: message})
+			_ = c.JSON(status, apperrors.ErrorResponse{Error: message, Code: codeOfStatus(status)})
 			return
 		}
 	}
@@ -49,6 +49,26 @@ func httpErrorHandler(c *echo.Context, err error) {
 	}
 
 	_ = c.JSON(appErr.HTTPStatus(), appErr.ToResponse())
+}
+
+// codeOfStatus is the code of an error Echo raised itself.
+func codeOfStatus(status int) apperrors.Code {
+	switch status {
+	case http.StatusForbidden:
+		return apperrors.CodeForbidden
+	case http.StatusNotFound:
+		return apperrors.CodeNotFound
+	case http.StatusMethodNotAllowed:
+		return apperrors.CodeMethodNotAllowed
+	case http.StatusRequestEntityTooLarge:
+		return apperrors.CodeBodyTooLarge
+	case http.StatusServiceUnavailable:
+		return apperrors.CodeUnavailable
+	}
+	if status >= http.StatusInternalServerError {
+		return apperrors.CodeInternal
+	}
+	return apperrors.CodeBadRequest
 }
 
 func parseOrigins(origins string) []string {
@@ -267,7 +287,7 @@ func rateLimiter(limit int, window time.Duration) echo.MiddlewareFunc {
 		},
 		DenyHandler: func(c *echo.Context, identifier string, err error) error {
 			c.Response().Header().Set("Retry-After", "60")
-			return c.JSON(http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+			return c.JSON(http.StatusTooManyRequests, apperrors.ErrorResponse{Error: "rate limit exceeded", Code: apperrors.CodeRateLimited})
 		},
 	})
 }
