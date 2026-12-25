@@ -47,6 +47,11 @@ const (
 	completeWait           = 10 * time.Second
 	maxMultipartPartNumber = 10000
 
+	// finishTimeout bounds what is finished whether or not its client waits
+	// for the answer. Storage's three attempts of ten seconds fit well inside
+	// it, and what the database does around them.
+	finishTimeout = 2 * time.Minute
+
 	// storageFullRetryAfter is the Retry-After, in seconds, when storage is
 	// at its cap.
 	storageFullRetryAfter = "600"
@@ -173,8 +178,11 @@ func (h *UploadHandler) CreateUploadSession(c *echo.Context) error {
 
 	// The secret, the upload and its object are on file before anything
 	// reaches storage: a taken public id is refused first, and nothing written
-	// can be lost track of.
-	if err := h.repo.StartUpload(ctx, secret, upload); err != nil {
+	// can be lost track of. A client that leaves doesn't stop this: a commit
+	// that is broken off may have happened all the same.
+	filing, cancel := finishing(ctx)
+	defer cancel()
+	if err := h.repo.StartUpload(filing, secret, upload); err != nil {
 		if errors.Is(err, domain.ErrDuplicate) {
 			return apperrors.ConflictError("secret with this public_id already exists").WithCode(apperrors.CodePublicIDTaken)
 		}
@@ -325,6 +333,12 @@ func (h *UploadHandler) CompleteUploadSession(c *echo.Context) error {
 			Code:  apperrors.CodeServerBusy,
 		})
 	}
+	// The client may leave from here on; its upload is completed all the same.
+	// If leaving stopped it once storage had assembled the object, a repeated
+	// complete would name a multipart upload that is gone, and storage may
+	// refuse that: the whole upload would be lost.
+	ctx, cancel = finishing(ctx)
+	defer cancel()
 	// stored records that storage assembled the object, so a later failure
 	// leaves an object that no live secret references.
 	stored := false
@@ -395,12 +409,25 @@ func (h *UploadHandler) completeUploadFailed(c *echo.Context, upload *domain.Upl
 	return storageFailed(c, "failed to complete multipart upload", err)
 }
 
+// finishing returns a context for work that a client must not stop by leaving.
+// It has the request's values, such as the id in the log, but not its end.
+func finishing(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+}
+
 // abandon ends an upload that can no longer become a secret. Its object is
 // doomed with it, and the cleanup removes whatever storage holds under its
 // key. If this fails too (the database is down, say), the upload's expiry
 // does the same; if a concurrent request completed the upload meanwhile, the
 // object belongs to that secret and stays.
+//
+// It is done also for a client that left, which may be why the upload failed.
+// The upload would otherwise hold its declared size against the storage cap
+// until it counts as idle, while the client has its budget back: by leaving
+// again and again, one address could fill the storage.
 func (h *UploadHandler) abandon(ctx context.Context, sessionID string) {
+	ctx, cancel := finishing(ctx)
+	defer cancel()
 	if err := h.repo.AbortUpload(ctx, sessionID, time.Now()); err != nil && !errors.Is(err, domain.ErrConflict) {
 		slog.ErrorContext(ctx, "failed to abandon upload", "error", err)
 	}

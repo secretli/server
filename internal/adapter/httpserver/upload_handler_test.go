@@ -24,7 +24,8 @@ import (
 
 // uploadMockRepo implements domain.UploadRepo the way the database does: an
 // upload, its secret and its object are separate rows, and GetUpload joins
-// them, so an abandoned upload no longer sees its secret or object.
+// them, so an abandoned upload no longer sees its secret or object. What
+// changes an upload fails like a transaction once its context has ended.
 type uploadMockRepo struct {
 	// mu stands in for the upload's row lock: CompleteUpload holds it while
 	// finalize runs.
@@ -39,6 +40,8 @@ type uploadMockRepo struct {
 	// completeErr fails the database step of CompleteUpload, after finalize.
 	completeErr error
 	abortCalls  int
+	// committed runs when StartUpload has committed, but not told its caller.
+	committed func()
 }
 
 func newUploadMockRepo() *uploadMockRepo {
@@ -50,7 +53,7 @@ func newUploadMockRepo() *uploadMockRepo {
 	}
 }
 
-func (m *uploadMockRepo) StartUpload(_ context.Context, secret *domain.Secret, upload *domain.Upload) error {
+func (m *uploadMockRepo) StartUpload(ctx context.Context, secret *domain.Secret, upload *domain.Upload) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -72,13 +75,19 @@ func (m *uploadMockRepo) StartUpload(_ context.Context, secret *domain.Secret, u
 		ExpiresAt:       upload.ExpiresAt,
 		Lifetime:        upload.Lifetime,
 	}
-	return nil
+	if m.committed != nil {
+		m.committed()
+	}
+	return ctx.Err()
 }
 
-func (m *uploadMockRepo) RecordS3UploadID(_ context.Context, storageKey, s3UploadID string) error {
+func (m *uploadMockRepo) RecordS3UploadID(ctx context.Context, storageKey, s3UploadID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.recordS3Err != nil {
 		return m.recordS3Err
 	}
@@ -150,7 +159,7 @@ func (m *uploadMockRepo) ClearUploadParts(_ context.Context, sessionID string) e
 	return nil
 }
 
-func (m *uploadMockRepo) CompleteUpload(_ context.Context, sessionID string, now time.Time, finalize func(*domain.Upload, []domain.UploadPart) error) (*domain.Upload, error) {
+func (m *uploadMockRepo) CompleteUpload(ctx context.Context, sessionID string, now time.Time, finalize func(*domain.Upload, []domain.UploadPart) error) (*domain.Upload, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -174,6 +183,9 @@ func (m *uploadMockRepo) CompleteUpload(_ context.Context, sessionID string, now
 	if m.completeErr != nil {
 		return nil, m.completeErr
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	secret, ok := m.secrets[upload.PublicID]
 	if !ok || secret.State != domain.SecretUploading {
 		return nil, fmt.Errorf("secret %q of upload %q is not uploading", upload.PublicID, sessionID)
@@ -192,11 +204,14 @@ func (m *uploadMockRepo) CompleteUpload(_ context.Context, sessionID string, now
 	return m.joined(upload), nil
 }
 
-func (m *uploadMockRepo) AbortUpload(_ context.Context, sessionID string, now time.Time) error {
+func (m *uploadMockRepo) AbortUpload(ctx context.Context, sessionID string, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.abortCalls++
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	upload, ok := m.uploads[sessionID]
 	if !ok {
 		return domain.ErrNotFound
@@ -243,8 +258,11 @@ func assertAbandoned(t *testing.T, repo *uploadMockRepo, upload *domain.Upload) 
 }
 
 // uploadMockStore records every call, so a test can tell that the handler
-// left storage alone.
+// left storage alone. during runs while storage starts or completes an upload;
+// if the call's context ends in it, storage does its part all the same, but
+// the call fails, as the S3 client's does.
 type uploadMockStore struct {
+	during         func()
 	mu             sync.Mutex
 	calls          []string
 	uploadID       string
@@ -288,12 +306,15 @@ func (m *uploadMockStore) Delete(_ context.Context, key string) error {
 	m.deleted = append(m.deleted, key)
 	return nil
 }
-func (m *uploadMockStore) CreateMultipartUpload(_ context.Context, _ string) (string, error) {
+func (m *uploadMockStore) CreateMultipartUpload(ctx context.Context, _ string) (string, error) {
 	m.record("CreateMultipartUpload")
 	if m.createErr != nil {
 		return "", m.createErr
 	}
-	return m.uploadID, nil
+	if m.during != nil {
+		m.during()
+	}
+	return m.uploadID, ctx.Err()
 }
 func (m *uploadMockStore) UploadPart(_ context.Context, _ string, _ string, partNumber int, reader io.Reader, _ int64) (string, error) {
 	m.record("UploadPart")
@@ -309,7 +330,7 @@ func (m *uploadMockStore) UploadPart(_ context.Context, _ string, _ string, part
 	m.uploadedParts[partNumber] = data
 	return fmt.Sprintf("etag-%d", partNumber), nil
 }
-func (m *uploadMockStore) CompleteMultipartUpload(_ context.Context, _ string, _ string, parts []domain.CompletedPart) error {
+func (m *uploadMockStore) CompleteMultipartUpload(ctx context.Context, _ string, _ string, parts []domain.CompletedPart) error {
 	m.record("CompleteMultipartUpload")
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -318,7 +339,10 @@ func (m *uploadMockStore) CompleteMultipartUpload(_ context.Context, _ string, _
 		return m.completeErr
 	}
 	m.completedParts = append([]domain.CompletedPart(nil), parts...)
-	return nil
+	if m.during != nil {
+		m.during()
+	}
+	return ctx.Err()
 }
 func (m *uploadMockStore) AbortMultipartUpload(_ context.Context, _ string, _ string) error {
 	m.record("AbortMultipartUpload")
@@ -1414,5 +1438,58 @@ func TestCompleteUploadSession_WhileStorageIsUnavailable(t *testing.T) {
 	store.completeErr = nil
 	if rec := callComplete(h, upload.SessionID, uploadToken); rec.Code != http.StatusCreated {
 		t.Errorf("retry status = %d, want %d. body: %s", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+}
+
+// A client may leave while its upload is started. Then nothing of it may stay
+// that counts against the storage cap, because the client gets its budget back.
+func TestUploadSession_CreateAbandonsTheUploadWhenTheClientLeaves(t *testing.T) {
+	for _, when := range []string{"the upload is filed", "storage starts it"} {
+		t.Run("while "+when, func(t *testing.T) {
+			repo := newUploadMockRepo()
+			store := newUploadMockStore()
+			h := NewUploadHandler(repo, store, 100*1024*1024, testMetrics())
+			h.budget = newUploadBudget(15*1024*1024, 15*1024*1024) // one 10 MiB upload, not two
+			ctx, leave := context.WithCancel(t.Context())
+			if when == "storage starts it" {
+				store.during = leave
+			} else {
+				repo.committed = leave
+			}
+
+			req := createUploadSessionHTTPRequest(t, createUploadBody("create-left")).WithContext(ctx)
+			callHandler(newEchoContext(req, httptest.NewRecorder()), h.CreateUploadSession)
+
+			assertAbandoned(t, repo, onlyUpload(t, repo, testPublicID("create-left")))
+			if rec := callCreate(t, h, createUploadBody("create-again")); rec.Code != http.StatusCreated {
+				t.Errorf("the next create: status = %d, want %d. body: %s", rec.Code, http.StatusCreated, rec.Body.String())
+			}
+		})
+	}
+}
+
+// A client that leaves while storage assembles its object never hears that
+// the secret is there, and completes again.
+func TestCompleteUploadSession_FinishesWhenTheClientLeaves(t *testing.T) {
+	repo := newUploadMockRepo()
+	store := newUploadMockStore()
+	uploadToken := testToken("complete left token")
+	upload := seedSinglePartUploadSession(repo, uploadToken)
+	h := NewUploadHandler(repo, store, 100*1024*1024, testMetrics())
+	ctx, leave := context.WithCancel(t.Context())
+	store.during = leave
+
+	c := newEchoContext(completeUploadRequest(upload.SessionID, uploadToken).WithContext(ctx), httptest.NewRecorder())
+	c.SetPathValues(echo.PathValues{{Name: "sessionID", Value: upload.SessionID}})
+	callHandler(c, h.CompleteUploadSession)
+
+	if secret := repo.secrets[upload.PublicID]; secret == nil || secret.State != domain.SecretLive {
+		t.Fatalf("secret = %+v, want it live", secret)
+	}
+	if rec := callComplete(h, upload.SessionID, uploadToken); rec.Code != http.StatusCreated {
+		t.Errorf("repeated complete: status = %d, want %d. body: %s", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+	if store.completeCalls != 1 {
+		t.Errorf("storage complete calls = %d, want 1", store.completeCalls)
 	}
 }
