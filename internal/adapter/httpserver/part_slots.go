@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 
 	apperrors "github.com/secretli/server/internal/platform/errors"
 )
@@ -79,6 +80,11 @@ func (s *partSlots) acquire(c *echo.Context, client string) (release func(), ok 
 		}, true
 	case <-ctx.Done():
 		giveBackClient()
+		if c.Request().Context().Err() != nil {
+			// The client left while it waited: nobody was turned away.
+			_ = c.NoContent(middleware.StatusCodeContextCanceled)
+			return nil, false
+		}
 		c.Response().Header().Set("Retry-After", strconv.Itoa(5))
 		_ = c.JSON(http.StatusServiceUnavailable, apperrors.ErrorResponse{
 			Error: "the server is busy with other uploads; try again shortly",

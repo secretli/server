@@ -21,13 +21,16 @@ func (a *App) registerRoutes() (*metrics.SecretMetrics, error) {
 	httpMetrics := metrics.NewHTTPMetrics(a.reg)
 	secretMetrics := metrics.NewSecretMetrics(a.reg)
 
-	// Middleware stack
+	// Middleware stack. Recover comes twice: first for the middleware itself,
+	// and again after the metrics and the request log. A handler's panic would
+	// otherwise skip both, and the alert on server errors never hear of it.
 	e.Use(middleware.Recover())
 	e.Use(dropUnfitRequestID())
 	e.Use(middleware.RequestIDWithConfig(middleware.RequestIDConfig{TargetHeader: echo.HeaderXRequestID}))
 	e.Use(correlationMiddleware())
 	e.Use(httpMetrics.Middleware())
 	e.Use(requestLogger())
+	e.Use(middleware.Recover())
 	e.Use(securityHeaders())
 
 	if origins := parseOrigins(a.cfg.AllowedOrigins); len(origins) > 0 {

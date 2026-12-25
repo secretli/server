@@ -107,7 +107,7 @@ After a database restore to an earlier point, the ledger and the bucket disagree
 
 | Metric | Type | What it counts |
 |---|---|---|
-| `secretli_http_requests_total` | counter | requests, by method, route and status code |
+| `secretli_http_requests_total` | counter | requests, by method, route and status code. 499 is a client that left before its answer; a method that isn't one of HTTP's counts as `other` |
 | `secretli_http_request_duration_seconds` | histogram | request durations, by method, route and status code |
 | `secretli_http_in_flight_requests` | gauge | requests being answered now |
 | `secretli_secrets_created_total` | counter | secrets created |

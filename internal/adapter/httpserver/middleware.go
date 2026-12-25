@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
 
+	"github.com/secretli/server/internal/adapter/metrics"
 	"github.com/secretli/server/internal/platform/correlation"
 	"github.com/secretli/server/internal/platform/crypto"
 	apperrors "github.com/secretli/server/internal/platform/errors"
@@ -22,6 +24,14 @@ import (
 
 func httpErrorHandler(c *echo.Context, err error) {
 	if resp, unwrapErr := echo.UnwrapResponse(c.Response()); unwrapErr == nil && resp.Committed {
+		return
+	}
+
+	// A client that leaves cancels its request, and with it the query or the
+	// wait that the handler was in. Nobody reads this answer; its status keeps
+	// the request out of the server's errors, and out of the alert on them.
+	if errors.Is(err, context.Canceled) && c.Request().Context().Err() != nil {
+		_ = c.NoContent(middleware.StatusCodeContextCanceled)
 		return
 	}
 
@@ -136,7 +146,7 @@ func requestLogger() echo.MiddlewareFunc {
 				route = "/*"
 			}
 			attrs := []any{
-				"method", v.Method,
+				"method", metrics.Method(v.Method),
 				"route", route,
 				"status", v.Status,
 				"duration_ms", v.Latency.Milliseconds(),

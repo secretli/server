@@ -248,8 +248,11 @@ func (h *TransferHandler) AwaitAnswer(c *echo.Context) error {
 		return err
 	}
 	answered, err := h.await(c.Request().Context(), transfer.TransferID, (*domain.Transfer).Answered)
-	if answered == nil || err != nil {
-		return h.awaitFailed(c, err)
+	if err != nil {
+		return err
+	}
+	if answered == nil {
+		return c.NoContent(http.StatusNoContent)
 	}
 	return c.JSON(http.StatusOK, map[string]any{
 		"share":        encodeTransferValue(answered.AnswerShare),
@@ -292,8 +295,11 @@ func (h *TransferHandler) AwaitDelivery(c *echo.Context) error {
 		return err
 	}
 	delivered, err := h.await(c.Request().Context(), transfer.TransferID, (*domain.Transfer).Delivered)
-	if delivered == nil || err != nil {
-		return h.awaitFailed(c, err)
+	if err != nil {
+		return err
+	}
+	if delivered == nil {
+		return c.NoContent(http.StatusNoContent)
 	}
 	return c.JSON(http.StatusOK, map[string]any{"sealed": encodeTransferValue(delivered.Delivery)})
 }
@@ -404,19 +410,6 @@ func (h *TransferHandler) await(ctx context.Context, transferID string, ready fu
 			timer.Stop()
 		case <-timer.C:
 		}
-	}
-}
-
-// awaitFailed answers a long-poll that ended without its leg.
-func (h *TransferHandler) awaitFailed(c *echo.Context, err error) error {
-	switch {
-	case err == nil:
-		return c.NoContent(http.StatusNoContent)
-	case errors.Is(err, context.Canceled):
-		// The client went away; there is nobody to answer.
-		return nil
-	default:
-		return err
 	}
 }
 
