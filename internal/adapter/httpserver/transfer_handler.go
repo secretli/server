@@ -112,9 +112,9 @@ func NewTransferHandler(repo domain.TransferRepo, events TransferEvents) *Transf
 // CreateTransfer opens a transfer with the sender's offer. The sender picks
 // the transfer id, because its PAKE share depends on it.
 func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
-	var req createTransferRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[createTransferRequest](c)
+	if err != nil {
+		return err
 	}
 	if !domain.ValidToken(req.TransferID) {
 		return apperrors.BadRequestError("transfer_id must be 32 bytes of unpadded base64url")
@@ -166,9 +166,9 @@ func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
 // the receiver answers. A claim that does not name version 2 is refused
 // before the nameplate is looked at, so it learns nothing about it.
 func (h *TransferHandler) ClaimTransfer(c *echo.Context) error {
-	var req claimTransferRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[claimTransferRequest](c)
+	if err != nil {
+		return err
 	}
 	if req.Nameplate < 1 || req.Nameplate > maxTransferNameplate {
 		return apperrors.BadRequestError("invalid nameplate")
@@ -211,9 +211,9 @@ func (h *TransferHandler) PostAnswer(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	var req transferAnswerRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[transferAnswerRequest](c)
+	if err != nil {
+		return err
 	}
 	share, err := decodeTransferValue(req.Share, domain.TransferShareBytes)
 	if err != nil {
@@ -268,9 +268,9 @@ func (h *TransferHandler) PostDelivery(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	var req transferDeliveryRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[transferDeliveryRequest](c)
+	if err != nil {
+		return err
 	}
 	sealed, err := decodeTransferValue(req.Sealed, domain.TransferDeliveryBytes)
 	if err != nil {

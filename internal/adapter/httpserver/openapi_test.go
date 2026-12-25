@@ -6,8 +6,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/labstack/echo/v5"
-
 	"github.com/secretli/server/internal/apispec"
 	"github.com/secretli/server/internal/platform/config"
 )
@@ -26,9 +24,6 @@ func TestOpenAPIDescribesEveryRoute(t *testing.T) {
 	parameter := regexp.MustCompile(`:(\w+)`)
 	var served []string
 	for _, route := range app.echo.Router().Routes() {
-		if route.Method == echo.RouteNotFound {
-			continue // a group's own 404, not part of the API
-		}
 		served = append(served, route.Method+" "+parameter.ReplaceAllString(route.Path, "{$1}"))
 	}
 	described := loadSpec(t).Operations()

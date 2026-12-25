@@ -293,6 +293,16 @@ func TestApp_SmallRequestBodyLimitIs64000Bytes(t *testing.T) {
 	if code := send(64_001); code != http.StatusRequestEntityTooLarge {
 		t.Errorf("64001 bytes: status = %d, want %d", code, http.StatusRequestEntityTooLarge)
 	}
+
+	// In chunks, a body doesn't say how long it is.
+	chunked := httptest.NewRequest(http.MethodPost, "/api/v1/transfers/claim", strings.NewReader(`"`+strings.Repeat("x", 64_000)+`"`))
+	chunked.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	chunked.ContentLength = -1
+	rec := httptest.NewRecorder()
+	app.echo.ServeHTTP(rec, chunked)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("64002 bytes in chunks: status = %d, want %d", rec.Code, http.StatusRequestEntityTooLarge)
+	}
 }
 
 func TestApp_EchoErrorsKeepTheirStatusAndShape(t *testing.T) {
@@ -308,6 +318,7 @@ func TestApp_EchoErrorsKeepTheirStatusAndShape(t *testing.T) {
 		{"unknown route", http.MethodGet, "/api/v1/unknown", http.StatusNotFound, `{"error":"Not Found","code":"not_found"}`},
 		{"unknown route under a group", http.MethodGet, "/api/v1/secrets/" + testPublicID("echo errors") + "/unknown", http.StatusNotFound, `{"error":"Not Found","code":"not_found"}`},
 		{"wrong method", http.MethodPost, "/api/v1/version", http.StatusMethodNotAllowed, `{"error":"Method Not Allowed","code":"method_not_allowed"}`},
+		{"wrong method under a group", http.MethodPut, "/api/v1/secrets/" + testPublicID("echo errors"), http.StatusMethodNotAllowed, `{"error":"Method Not Allowed","code":"method_not_allowed"}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -430,5 +441,35 @@ func TestApp_PanicIsAnInternalServerError(t *testing.T) {
 	counts, inFlight := requestMetrics(t, app)
 	if counts["GET /panic 500"] != 1 || inFlight != 0 {
 		t.Errorf("counted %v, %v still in flight; want one 500 and none", counts, inFlight)
+	}
+}
+
+// Only a route's own requests may use up its rate limit.
+func TestApp_UnknownPathsLeaveTheRateLimitsAlone(t *testing.T) {
+	app := newTestApp(t, config.Config{MaxFileSize: 1 << 20})
+	send := func(method, path string) int {
+		rec := httptest.NewRecorder()
+		app.echo.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		return rec.Code
+	}
+
+	secret := "/api/v1/secrets/" + testPublicID("unknown paths")
+	for range 100 {
+		send(http.MethodGet, secret+"/unknown")
+	}
+	if code := send(http.MethodDelete, secret); code == http.StatusTooManyRequests {
+		t.Error("requests for paths that don't exist used up the deletes")
+	}
+}
+
+func TestApp_ValidationNamesTheFieldsAsTheClientDoes(t *testing.T) {
+	app := newTestApp(t, config.Config{MaxFileSize: 1 << 20})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/secrets/uploads", strings.NewReader(`{}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	app.echo.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"public_id is required"`) {
+		t.Errorf("%d %s; want a 400 that says public_id is required", rec.Code, rec.Body.String())
 	}
 }

@@ -101,9 +101,9 @@ func NewUploadHandler(repo domain.UploadRepo, fileStore domain.MultipartFileStor
 }
 
 func (h *UploadHandler) CreateUploadSession(c *echo.Context) error {
-	var req createUploadSessionRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[createUploadSessionRequest](c)
+	if err != nil {
+		return err
 	}
 	if details := h.validateRequest(&req); details != nil {
 		return validationError(details)

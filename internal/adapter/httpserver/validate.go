@@ -15,7 +15,7 @@ func newValidator() *validator.Validate {
 	v := validator.New(validator.WithRequiredStructEnabled())
 
 	v.RegisterTagNameFunc(func(fld reflect.StructField) string {
-		tag := fld.Tag.Get("form")
+		tag := fld.Tag.Get("json")
 		split := strings.SplitN(tag, ",", 2)
 		name := split[0]
 
