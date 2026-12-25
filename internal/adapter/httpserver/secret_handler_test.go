@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/labstack/echo/v5"
@@ -1489,5 +1492,60 @@ func TestStartRetrievalSession_ReusableSecretWhileStorageIsUnavailable(t *testin
 
 	if rec := postRetrievalSession(h, publicID, blobToken); rec.Code != http.StatusCreated {
 		t.Errorf("status = %d, want %d. body: %s", rec.Code, http.StatusCreated, rec.Body.String())
+	}
+}
+
+// brokenOffStore starts to send an object and breaks off with err.
+type brokenOffStore struct {
+	*mockFileStore
+	err error
+}
+
+func (s brokenOffStore) GetRange(context.Context, string, int64, int64) (io.ReadCloser, error) {
+	return io.NopCloser(io.MultiReader(strings.NewReader("a"), iotest.ErrReader(s.err))), nil
+}
+
+func TestRetrieveSecretRange_BrokenOff(t *testing.T) {
+	tests := []struct {
+		name       string
+		clientLeft bool
+		err        error
+	}{
+		{"by storage", false, io.ErrUnexpectedEOF},
+		{"by the client", true, context.Canceled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			repo, fs := newMockRepo(), newMockFileStore()
+			publicID, sessionToken := testPublicID("range cut"), testToken("range cut session")
+			seedSecret(repo, fs, publicID, testToken("range cut blob"), testToken("range cut deletion"), false)
+			repo.sessions[tokencrypto.TokenHash(sessionToken)] = mockRetrievalSession{publicID: publicID, expiresAt: time.Now().Add(time.Minute)}
+			h := NewSecretHandler(repo, brokenOffStore{fs, tt.err})
+
+			ctx, leave := context.WithCancel(t.Context())
+			defer leave()
+			if tt.clientLeft {
+				leave()
+			}
+			req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+sessionToken)
+			req.Header.Set("Range", "bytes=0-1")
+			c := newEchoContext(req, httptest.NewRecorder())
+			c.SetPathValues(echo.PathValues{{Name: "publicID", Value: publicID}})
+
+			// The line in the request log has the error either way.
+			if err := h.RetrieveSecretRange(c); !errors.Is(err, tt.err) {
+				t.Errorf("error = %v, want %v", err, tt.err)
+			}
+			// Only storage's is the server's own.
+			if logged := strings.Contains(logs.String(), `"level":"ERROR"`); logged == tt.clientLeft {
+				t.Errorf("logged as an error: %v; log: %s", logged, logs.String())
+			}
+		})
 	}
 }

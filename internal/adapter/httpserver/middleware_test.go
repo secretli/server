@@ -2,8 +2,10 @@ package httpserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -94,6 +96,27 @@ func TestHTTPErrorHandler(t *testing.T) {
 		}
 		if resp.Error != "internal server error" {
 			t.Errorf("error = %q, want %q", resp.Error, "internal server error")
+		}
+	})
+
+	t.Run("a client that left is no server error", func(t *testing.T) {
+		failed := apperrors.InternalError("failed to read", fmt.Errorf("query: %w", context.Canceled))
+		answer := func(ctx context.Context) int {
+			e := echo.New()
+			req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			httpErrorHandler(e.NewContext(req, rec), failed)
+			return rec.Code
+		}
+
+		left, leave := context.WithCancel(t.Context())
+		leave()
+		if code := answer(left); code != middleware.StatusCodeContextCanceled {
+			t.Errorf("the client left: status = %d, want %d", code, middleware.StatusCodeContextCanceled)
+		}
+		// Something of the server's own was cancelled.
+		if code := answer(t.Context()); code != http.StatusInternalServerError {
+			t.Errorf("the client waits: status = %d, want %d", code, http.StatusInternalServerError)
 		}
 	})
 

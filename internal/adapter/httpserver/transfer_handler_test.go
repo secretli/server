@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/secretli/server/internal/domain"
@@ -669,4 +670,18 @@ func TestTransferRoutesAreRegistered(t *testing.T) {
 	app.echo.ServeHTTP(rec, req)
 
 	expectStatus(t, "create", rec, http.StatusCreated)
+}
+
+func TestTransferLongPollEndsWhenTheClientLeaves(t *testing.T) {
+	s := newTransferTestServerWith(t, nil, time.Minute, time.Minute)
+	sender := s.open(t)
+	ctx, leave := context.WithCancel(t.Context())
+	time.AfterFunc(20*time.Millisecond, leave)
+
+	req := httptest.NewRequest(http.MethodGet, legPath(sender.TransferID, "answer"), nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+sender.SenderToken)
+	rec := httptest.NewRecorder()
+	s.e.ServeHTTP(rec, req)
+
+	expectStatus(t, "poll of a client that left", rec, middleware.StatusCodeContextCanceled)
 }

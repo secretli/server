@@ -42,6 +42,13 @@ func New(cfg config.Config, version string, pool *pgxpool.Pool, secretRepo domai
 		// Echo's own messages go through the correlated application logger.
 		Logger:           slog.Default(),
 		HTTPErrorHandler: httpErrorHandler,
+		// Refuses to register a route twice. Echo's own router lets the second
+		// one replace the first without a word.
+		Router: echo.NewRouter(echo.RouterConfig{}),
+		// Otherwise every group answers 404 for all paths under it: also where
+		// only the method is wrong, which is a 405, and at the expense of the
+		// rate limit of whichever group was registered last.
+		NoGroupAutoRegister404Routes: true,
 		// Never trust client-supplied X-Forwarded-For unless a proxy is
 		// configured; the rate limiters key on the client IP.
 		IPExtractor: ipExtractor,

@@ -112,9 +112,9 @@ func NewTransferHandler(repo domain.TransferRepo, events TransferEvents) *Transf
 // CreateTransfer opens a transfer with the sender's offer. The sender picks
 // the transfer id, because its PAKE share depends on it.
 func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
-	var req createTransferRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[createTransferRequest](c)
+	if err != nil {
+		return err
 	}
 	if !domain.ValidToken(req.TransferID) {
 		return apperrors.BadRequestError("transfer_id must be 32 bytes of unpadded base64url")
@@ -166,9 +166,9 @@ func (h *TransferHandler) CreateTransfer(c *echo.Context) error {
 // the receiver answers. A claim that does not name version 2 is refused
 // before the nameplate is looked at, so it learns nothing about it.
 func (h *TransferHandler) ClaimTransfer(c *echo.Context) error {
-	var req claimTransferRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[claimTransferRequest](c)
+	if err != nil {
+		return err
 	}
 	if req.Nameplate < 1 || req.Nameplate > maxTransferNameplate {
 		return apperrors.BadRequestError("invalid nameplate")
@@ -211,9 +211,9 @@ func (h *TransferHandler) PostAnswer(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	var req transferAnswerRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[transferAnswerRequest](c)
+	if err != nil {
+		return err
 	}
 	share, err := decodeTransferValue(req.Share, domain.TransferShareBytes)
 	if err != nil {
@@ -248,8 +248,11 @@ func (h *TransferHandler) AwaitAnswer(c *echo.Context) error {
 		return err
 	}
 	answered, err := h.await(c.Request().Context(), transfer.TransferID, (*domain.Transfer).Answered)
-	if answered == nil || err != nil {
-		return h.awaitFailed(c, err)
+	if err != nil {
+		return err
+	}
+	if answered == nil {
+		return c.NoContent(http.StatusNoContent)
 	}
 	return c.JSON(http.StatusOK, map[string]any{
 		"share":        encodeTransferValue(answered.AnswerShare),
@@ -265,9 +268,9 @@ func (h *TransferHandler) PostDelivery(c *echo.Context) error {
 	if err != nil {
 		return err
 	}
-	var req transferDeliveryRequest
-	if err := c.Bind(&req); err != nil {
-		return apperrors.BadRequestError("invalid request body")
+	req, err := parse[transferDeliveryRequest](c)
+	if err != nil {
+		return err
 	}
 	sealed, err := decodeTransferValue(req.Sealed, domain.TransferDeliveryBytes)
 	if err != nil {
@@ -292,8 +295,11 @@ func (h *TransferHandler) AwaitDelivery(c *echo.Context) error {
 		return err
 	}
 	delivered, err := h.await(c.Request().Context(), transfer.TransferID, (*domain.Transfer).Delivered)
-	if delivered == nil || err != nil {
-		return h.awaitFailed(c, err)
+	if err != nil {
+		return err
+	}
+	if delivered == nil {
+		return c.NoContent(http.StatusNoContent)
 	}
 	return c.JSON(http.StatusOK, map[string]any{"sealed": encodeTransferValue(delivered.Delivery)})
 }
@@ -404,19 +410,6 @@ func (h *TransferHandler) await(ctx context.Context, transferID string, ready fu
 			timer.Stop()
 		case <-timer.C:
 		}
-	}
-}
-
-// awaitFailed answers a long-poll that ended without its leg.
-func (h *TransferHandler) awaitFailed(c *echo.Context, err error) error {
-	switch {
-	case err == nil:
-		return c.NoContent(http.StatusNoContent)
-	case errors.Is(err, context.Canceled):
-		// The client went away; there is nobody to answer.
-		return nil
-	default:
-		return err
 	}
 }
 

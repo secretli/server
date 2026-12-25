@@ -293,6 +293,16 @@ func TestApp_SmallRequestBodyLimitIs64000Bytes(t *testing.T) {
 	if code := send(64_001); code != http.StatusRequestEntityTooLarge {
 		t.Errorf("64001 bytes: status = %d, want %d", code, http.StatusRequestEntityTooLarge)
 	}
+
+	// In chunks, a body doesn't say how long it is.
+	chunked := httptest.NewRequest(http.MethodPost, "/api/v1/transfers/claim", strings.NewReader(`"`+strings.Repeat("x", 64_000)+`"`))
+	chunked.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	chunked.ContentLength = -1
+	rec := httptest.NewRecorder()
+	app.echo.ServeHTTP(rec, chunked)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("64002 bytes in chunks: status = %d, want %d", rec.Code, http.StatusRequestEntityTooLarge)
+	}
 }
 
 func TestApp_EchoErrorsKeepTheirStatusAndShape(t *testing.T) {
@@ -308,6 +318,7 @@ func TestApp_EchoErrorsKeepTheirStatusAndShape(t *testing.T) {
 		{"unknown route", http.MethodGet, "/api/v1/unknown", http.StatusNotFound, `{"error":"Not Found","code":"not_found"}`},
 		{"unknown route under a group", http.MethodGet, "/api/v1/secrets/" + testPublicID("echo errors") + "/unknown", http.StatusNotFound, `{"error":"Not Found","code":"not_found"}`},
 		{"wrong method", http.MethodPost, "/api/v1/version", http.StatusMethodNotAllowed, `{"error":"Method Not Allowed","code":"method_not_allowed"}`},
+		{"wrong method under a group", http.MethodPut, "/api/v1/secrets/" + testPublicID("echo errors"), http.StatusMethodNotAllowed, `{"error":"Method Not Allowed","code":"method_not_allowed"}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -323,6 +334,32 @@ func TestApp_EchoErrorsKeepTheirStatusAndShape(t *testing.T) {
 	}
 }
 
+// requestMetrics returns how many requests the metrics count, by method, route
+// and status code, and how many they take to be in flight.
+func requestMetrics(t *testing.T, app *App) (counts map[string]float64, inFlight float64) {
+	t.Helper()
+	families, err := app.reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts = map[string]float64{}
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			switch family.GetName() {
+			case "secretli_http_in_flight_requests":
+				inFlight = metric.GetGauge().GetValue()
+			case "secretli_http_requests_total":
+				labels := map[string]string{}
+				for _, label := range metric.GetLabel() {
+					labels[label.GetName()] = label.GetValue()
+				}
+				counts[labels["method"]+" "+labels["route"]+" "+labels["status_code"]] = metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return counts, inFlight
+}
+
 func TestApp_HTTPMetricsLabelRouteAndStatus(t *testing.T) {
 	app := newTestApp(t, config.Config{MaxFileSize: 1 << 20})
 	publicID := testPublicID("metrics")
@@ -334,6 +371,9 @@ func TestApp_HTTPMetricsLabelRouteAndStatus(t *testing.T) {
 		// Echo's own errors.
 		httptest.NewRequest(http.MethodGet, "/api/v1/unknown/"+publicID, nil),
 		httptest.NewRequest(http.MethodPost, "/api/v1/version", nil),
+		// Methods the client made up.
+		httptest.NewRequest("BREW", "/api/v1/version", nil),
+		httptest.NewRequest("WHEN", "/api/v1/version", nil),
 	}
 	oversized := httptest.NewRequest(http.MethodPost, "/api/v1/transfers/claim", strings.NewReader(strings.Repeat(" ", 64_001)))
 	oversized.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
@@ -342,29 +382,13 @@ func TestApp_HTTPMetricsLabelRouteAndStatus(t *testing.T) {
 		app.echo.ServeHTTP(httptest.NewRecorder(), req)
 	}
 
-	families, err := app.reg.Gather()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]float64{}
-	for _, family := range families {
-		if family.GetName() != "secretli_http_requests_total" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			labels := map[string]string{}
-			for _, label := range metric.GetLabel() {
-				labels[label.GetName()] = label.GetValue()
-			}
-			got[labels["method"]+" "+labels["route"]+" "+labels["status_code"]] = metric.GetCounter().GetValue()
-		}
-	}
-
+	got, _ := requestMetrics(t, app)
 	want := map[string]float64{
 		"GET /api/v1/version 200":                1,
 		"GET /api/v1/secrets/:publicID/meta 400": 1,
 		"GET /* 404":                             1,
 		"POST /api/v1/version 405":               1,
+		"other /api/v1/version 405":              2,
 		"POST /api/v1/transfers/claim 413":       1,
 	}
 	for key, count := range want {
@@ -409,5 +433,43 @@ func TestApp_PanicIsAnInternalServerError(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "boom") {
 		t.Errorf("panic not logged: %s", logs.String())
+	}
+	// It is a request like any other, or the alert on server errors stays silent.
+	if !strings.Contains(logs.String(), `"msg":"request","method":"GET","route":"/panic","status":500`) {
+		t.Errorf("request not logged: %s", logs.String())
+	}
+	counts, inFlight := requestMetrics(t, app)
+	if counts["GET /panic 500"] != 1 || inFlight != 0 {
+		t.Errorf("counted %v, %v still in flight; want one 500 and none", counts, inFlight)
+	}
+}
+
+// Only a route's own requests may use up its rate limit.
+func TestApp_UnknownPathsLeaveTheRateLimitsAlone(t *testing.T) {
+	app := newTestApp(t, config.Config{MaxFileSize: 1 << 20})
+	send := func(method, path string) int {
+		rec := httptest.NewRecorder()
+		app.echo.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		return rec.Code
+	}
+
+	secret := "/api/v1/secrets/" + testPublicID("unknown paths")
+	for range 100 {
+		send(http.MethodGet, secret+"/unknown")
+	}
+	if code := send(http.MethodDelete, secret); code == http.StatusTooManyRequests {
+		t.Error("requests for paths that don't exist used up the deletes")
+	}
+}
+
+func TestApp_ValidationNamesTheFieldsAsTheClientDoes(t *testing.T) {
+	app := newTestApp(t, config.Config{MaxFileSize: 1 << 20})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/secrets/uploads", strings.NewReader(`{}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	app.echo.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"public_id is required"`) {
+		t.Errorf("%d %s; want a 400 that says public_id is required", rec.Code, rec.Body.String())
 	}
 }

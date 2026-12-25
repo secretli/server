@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"net/http"
 	"strconv"
 	"time"
 
@@ -55,10 +56,9 @@ func (m *HTTPMetrics) Middleware() echo.MiddlewareFunc {
 
 			start := time.Now()
 			m.InFlightGauge.Inc()
+			defer m.InFlightGauge.Dec()
 
 			err := next(c)
-
-			m.InFlightGauge.Dec()
 
 			route := c.Path()
 			if route == "" {
@@ -71,7 +71,7 @@ func (m *HTTPMetrics) Middleware() echo.MiddlewareFunc {
 			_, status := echo.ResolveResponseStatus(c.Response(), err)
 
 			labels := prometheus.Labels{
-				"method":      c.Request().Method,
+				"method":      Method(c.Request().Method),
 				"route":       route,
 				"status_code": strconv.Itoa(status),
 			}
@@ -81,4 +81,18 @@ func (m *HTTPMetrics) Middleware() echo.MiddlewareFunc {
 			return err
 		}
 	}
+}
+
+// Method is what the metrics and the request log call a request's method: its
+// name if it is one of HTTP's, and "other" if not. A client may send any word,
+// up to a megabyte long, and each new one would be a time series of its own,
+// which stays in memory until the server restarts.
+func Method(name string) string {
+	switch name {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodConnect,
+		http.MethodOptions, http.MethodTrace:
+		return name
+	}
+	return "other"
 }

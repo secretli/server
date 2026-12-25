@@ -1,12 +1,14 @@
 package httpserver
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 )
 
 func TestPartSlotsBoundTheInstanceAndEachClient(t *testing.T) {
@@ -58,5 +60,27 @@ func TestPartSlotsBoundTheInstanceAndEachClient(t *testing.T) {
 	defer slots.mu.Unlock()
 	if len(slots.taken) != 0 || len(slots.all) != 0 {
 		t.Errorf("after every release: %v per client, %d in all", slots.taken, len(slots.all))
+	}
+}
+
+func TestPartSlotsWaitEndsWhenTheClientLeaves(t *testing.T) {
+	slots := newPartSlots(1, 2, time.Minute)
+	slots.all <- struct{}{} // the only slot is taken
+	ctx, leave := context.WithCancel(t.Context())
+	time.AfterFunc(10*time.Millisecond, leave)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/", nil).WithContext(ctx)
+	release, ok := slots.acquire(echo.New().NewContext(req, rec), "198.51.100.7")
+
+	if ok || release != nil {
+		t.Fatal("got a slot the instance doesn't have")
+	}
+	// Not a 503: the server turned nobody away.
+	if rec.Code != middleware.StatusCodeContextCanceled {
+		t.Errorf("status = %d, want %d", rec.Code, middleware.StatusCodeContextCanceled)
+	}
+	if len(slots.taken) != 0 {
+		t.Errorf("still counted for the client that left: %v", slots.taken)
 	}
 }

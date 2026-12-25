@@ -193,8 +193,13 @@ func (h *SecretHandler) RetrieveSecretRange(c *echo.Context) error {
 		}
 	}}
 	if _, err := io.Copy(resp, body); err != nil {
-		slog.ErrorContext(ctx, "failed to stream blob range to client", "error", err)
-		return nil
+		// A client that stops its download cancels the request; then the
+		// request log's line, which has the error, is enough. Otherwise it was
+		// storage that broke off.
+		if ctx.Err() == nil {
+			slog.ErrorContext(ctx, "failed to stream blob range to client", "error", err)
+		}
+		return err
 	}
 
 	return nil
